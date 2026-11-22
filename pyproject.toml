@@ -1,0 +1,54 @@
+[project]
+name = "restaurant-pdv"
+version = "0.1.0"
+description = "PDV local, offline-first, para restaurantes"
+readme = "README.md"
+authors = [
+    { name = "spacedev13", email = "davibitsx@gmail.com" }
+]
+requires-python = ">=3.14"
+dependencies = [
+    "alembic>=1.20.1",
+    "argon2-cffi>=25.1.0",
+    "fastapi>=0.165.0",
+    "nicegui>=4.0.0",
+    "pydantic-settings>=2.16.3",
+    "python-escpos>=3.1",
+    "python-multipart>=0.0.34",
+    "sqlalchemy>=2.1.9",
+]
+
+[project.scripts]
+pdv = "pdv.main:main"
+pdv-bootstrap = "pdv.bootstrap:main"
+pdv-backup = "pdv.backup:main"
+
+[build-system]
+requires = ["uv_build>=0.12.23,<0.13.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "pdv"
+
+[dependency-groups]
+dev = [
+    "httpx>=0.28.1",
+    "mypy>=2.4.1",
+    "pytest>=9.2.0",
+    "ruff>=0.17.6",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py314"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.mypy]
+python_version = "3.14"
+strict = true
+packages = ["pdv"]
