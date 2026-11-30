@@ -40,8 +40,9 @@ def main() -> None:
         restaurant = Restaurant(name=args.restaurant, timezone=args.timezone)
         db.add(restaurant)
         db.flush()
-        station = KitchenStation(restaurant_id=restaurant.id, code="EXPEDICAO", name="Expedição")
+        station = KitchenStation(restaurant_id=restaurant.id, code="COZINHA", name="Cozinha")
         db.add(station)
+        db.add(KitchenStation(restaurant_id=restaurant.id, code="BAR", name="Bar"))
         db.flush()
         roles: dict[str, Role] = {}
         for code, (name, permissions) in ROLE_PRESETS.items():

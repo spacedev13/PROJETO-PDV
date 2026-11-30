@@ -44,6 +44,19 @@ ALL_PERMISSIONS = frozenset(
     }
 )
 
+WAITER_PERMISSIONS = [
+    "products:read",
+    "tables:view",
+    "tables:open",
+    "tables:assign",
+    "tables:transfer",
+    "tables:close",
+    "orders:create",
+    "orders:view",
+    "orders:deliver",
+]
+
+
 ROLE_PRESETS: dict[str, tuple[str, list[str]]] = {
     "admin": ("Administrador", sorted(ALL_PERMISSIONS)),
     "manager": (
@@ -59,7 +72,6 @@ ROLE_PRESETS: dict[str, tuple[str, list[str]]] = {
             "tables:transfer",
             "tables:close",
             "orders:view",
-            "orders:cancel",
             "orders:deliver",
             "kitchen:view",
             "kitchen:update",
@@ -70,21 +82,12 @@ ROLE_PRESETS: dict[str, tuple[str, list[str]]] = {
             "reports:view",
         ],
     ),
-    "waiter": (
-        "Garçom",
-        [
-            "products:read",
-            "tables:view",
-            "tables:open",
-            "tables:assign",
-            "tables:transfer",
-            "tables:close",
-            "orders:create",
-            "orders:view",
-            "orders:deliver",
-        ],
+    "waiter": ("Garçom", WAITER_PERMISSIONS),
+    "waiter_leader": (
+        "Garçom Líder",
+        sorted([*WAITER_PERMISSIONS, "orders:cancel"]),
     ),
-    "kitchen": ("Cozinha", ["kitchen:view", "kitchen:update"]),
+    "kitchen": ("Cozinha", ["products:read", "kitchen:view", "kitchen:update"]),
 }
 
 

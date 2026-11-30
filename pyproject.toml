@@ -13,6 +13,7 @@ dependencies = [
     "fastapi>=0.165.0",
     "nicegui>=4.0.0",
     "pydantic-settings>=2.16.3",
+    "psycopg[binary]>=3.2.10",
     "python-escpos>=3.1",
     "python-multipart>=0.0.34",
     "sqlalchemy>=2.1.9",
@@ -22,6 +23,8 @@ dependencies = [
 pdv = "pdv.main:main"
 pdv-bootstrap = "pdv.bootstrap:main"
 pdv-backup = "pdv.backup:main"
+pdv-restore = "pdv.restore:main"
+pdv-migrate-postgresql = "pdv.migrate_postgresql:main"
 
 [build-system]
 requires = ["uv_build>=0.12.23,<0.13.0"]

@@ -6,7 +6,7 @@
 
 Este documento é a fonte de verdade para um PDV de salão operado por funcionários. Define o comportamento observável, persistência, segurança, contratos e gates de entrega. O Codex deve implementar fatias verticais pequenas, sem interpretar recomendações como funcionalidades prontas. Se uma decisão mudar, registrar um ADR, atualizar requisitos, migrações, contratos e testes na mesma mudança.
 
-**Decisões definitivas (D):** servidor local, operação sem internet, Python, FastAPI, NiceGUI inicial, SQLAlchemy 2, Alembic, SQLite WAL, monólito modular, WebSockets para atualização, pedidos apenas por funcionários autorizados, KDS, impressão desacoplada e relatórios operacionais. **Recomendações de engenharia (R):** parâmetros numéricos, regras de encerramento, retenção, provisionamento TLS e limites de instalação abaixo; validar em piloto antes de prometer SLA comercial. **Fora do escopo:** QR Code, cardápio digital, interface ou sessões de clientes, chamada de garçom, autoatendimento, delivery, marketplace, pagamentos, caixa, conciliação, integração fiscal, estoque avançado e microsserviços. Não criar entidades, endpoints ou UI para esses itens. Valores de pedidos não são receita recebida.
+**Decisões definitivas (D):** servidor local, operação LAN sem depender da internet para pedidos/KDS, Python, FastAPI, NiceGUI inicial, SQLAlchemy 2, Alembic, PostgreSQL local, monólito modular, WebSockets para atualização, pedidos apenas por funcionários autorizados, KDS, impressão desacoplada e relatórios operacionais. **Recomendações de engenharia (R):** parâmetros numéricos, regras de encerramento, retenção, provisionamento TLS e limites de instalação abaixo; validar em piloto antes de prometer SLA comercial. **Fora do escopo:** QR Code, cardápio digital, interface ou sessões de clientes, chamada de garçom, autoatendimento, delivery, marketplace, pagamentos, caixa, conciliação e estoque avançado. NFC-e modelo 65 encontra-se somente em preparação, desativada até credenciamento, homologação e ativação controlada. Valores de pedidos não são receita recebida.
 
 O escopo de cada instalação é um restaurante. `restaurants` contém uma linha de identidade/configuração local; `restaurant_id` nas entidades facilita auditoria e migração futura, mas **não** autoriza multiempresa na mesma instância. Não existe fluxo público anônimo de operação. Integrações externas não são necessárias para criar, consultar ou preparar pedidos.
 
@@ -40,7 +40,7 @@ O escopo de cada instalação é um restaurante. `restaurants` contém uma linha
 | Código | Exigência e validação |
 |---|---|
 | RNF-001 | Operar sem internet; teste com WAN cortada e LAN ativa para login, pedidos, KDS e impressão. |
-| RNF-002 | SQLite no disco local, WAL, FK por conexão, busy timeout, transações curtas; teste de concorrência e reinício. |
+| RNF-002 | PostgreSQL local em volume persistente, pool limitado, transações curtas, backup `pg_dump` e restauração isolada; teste de concorrência e reinício. |
 | RNF-003 | Autenticação, autorização por ação e recurso, TLS, CSRF, limites de entrada e logs sem credenciais; testes negativos. |
 | RNF-004 | Nenhum estado confirmado só por WebSocket; recuperação por snapshot HTTP após lacuna de sequência ou reconexão. |
 | RNF-005 | Efeitos assíncronos duráveis e ao menos uma tentativa após reinício; deduplicação em consumidores. |
@@ -60,7 +60,7 @@ flowchart TD
   K["KDS no navegador"] --> A
   M["Administração e relatórios"] --> A
   A --> S["Serviços de aplicação e domínio"]
-  S --> B["SQLite local em WAL"]
+  S --> B["PostgreSQL local em volume persistente"]
   S --> O["Outbox e workers locais"]
   O --> B
   O --> P["Impressoras por setor"]
@@ -69,7 +69,7 @@ flowchart TD
 
 Servidor único ligado por Ethernet ao switch/roteador; celulares e tablets por Wi-Fi, impressoras TCP/IP na LAN; IP reservado por DHCP e nome local resolvível estável. Instalação por cliente, processo ASGI único inicialmente, worker de tarefas integrado ao mesmo serviço com eleição/lease no banco. **R:** processo separado de worker se a impressão bloquear o processo web; usar a mesma política de claim e não depender de memória compartilhada. NiceGUI e FastAPI devem compartilhar autenticação e serviços; nunca chamar endpoints com credenciais administrativas embutidas. Evitar múltiplos processos Uvicorn até comprovar que conexões NiceGUI, broadcast e workers funcionam sem estado em memória entre processos. O banco é a única verdade durável.
 
-Direção de dependências: `ui/api -> application -> domain`; `infrastructure -> interfaces de application/domain`; composição em `main.py`. Uma unidade de trabalho gerencia toda a transação de um caso de uso. A UI recebe DTOs; não acessa ORM diretamente. Dados em diretório persistente fora do código, com permissões do usuário de serviço; WAL e SHM no mesmo disco local. Rotas e serviços aceitam `restaurant_id` do contexto de instalação, nunca do corpo do cliente.
+Direção de dependências: `ui/api -> application -> domain`; `infrastructure -> interfaces de application/domain`; composição em `main.py`. Uma unidade de trabalho gerencia toda a transação de um caso de uso. A UI recebe DTOs; não acessa ORM diretamente. Dados e banco ficam em volumes persistentes fora do código, com permissões do usuário de serviço. Rotas e serviços aceitam `restaurant_id` do contexto de instalação, nunca do corpo do cliente.
 
 | Módulo | Responsabilidade | Dependência autorizada |
 |---|---|---|
@@ -85,7 +85,7 @@ Direção de dependências: `ui/api -> application -> domain`; `infrastructure -
 
 Estrutura sugerida: `pyproject.toml`, `.env.example`, `src/pdv/{main.py,config.py,core/,modules/{identity,catalog,tables,orders,kitchen,printing,notifications,analytics,terminals}/,infrastructure/{persistence,realtime,background_jobs,printers}/,ui/{admin,waiter,kitchen,analytics,components}/}`, `migrations/versions/`, `tests/{unit,integration,e2e,failure}/`, `scripts/{bootstrap,backup,restore}.py`, `deploy/{systemd,windows}/`, `docs/{architecture,database,security,deployment,adr}/`. Em cada módulo, criar `domain/`, `application/`, `infrastructure/`, `api/` apenas quando houver código real. Compartilhar apenas DTOs e interfaces explícitas; sem importação circular.
 
-Stack aprovada: Python, FastAPI/Pydantic 2/pydantic-settings, NiceGUI, Uvicorn, SQLAlchemy 2/Alembic, SQLite, WebSockets, python-escpos com driver substituível, Pytest/HTTPX, Playwright para fluxos críticos, SQL/Pandas/Plotly para análises apropriadas, Ruff e mypy/Pyright, `pyproject.toml` e uv ou equivalente. Fixar versões exatas em lockfile **na implementação**, após verificar compatibilidade e suporte atuais; este documento fixa linhas arquiteturais, não versões transitórias. SQL agregado deve ser preferido a carregar todo o histórico em Pandas. ESC/POS só com teste no modelo físico. Documentação SQLite confirma um escritor por vez em WAL; o driver SQLite com SQLAlchemy requer configuração deliberada de semântica transacional. Referências oficiais: [SQLite WAL](https://www.sqlite.org/wal.html), [SQLite Backup API](https://www.sqlite.org/backup.html), [SQLAlchemy SQLite](https://docs.sqlalchemy.org/en/20/dialects/sqlite.html), [NiceGUI deployment](https://nicegui.io/documentation/section_configuration_deployment).
+Stack aprovada: Python, FastAPI/Pydantic 2/pydantic-settings, NiceGUI, Uvicorn, SQLAlchemy 2/Alembic, PostgreSQL, WebSockets, python-escpos com driver substituível, Pytest/HTTPX, Playwright para fluxos críticos, SQL/Pandas/Plotly para análises apropriadas, Ruff e mypy/Pyright, Docker Compose e uv ou equivalente. Fixar versões exatas em lockfile **na implementação**, após verificar compatibilidade e suporte atuais; este documento fixa linhas arquiteturais, não versões transitórias. SQL agregado deve ser preferido a carregar todo o histórico em Pandas. ESC/POS só com teste no modelo físico. PostgreSQL usa transações explícitas, índices parciais e locks/advisory locks onde necessários para manter invariantes.
 
 ## 4. Políticas operacionais fechadas para o MVP
 
@@ -105,7 +105,7 @@ Stack aprovada: Python, FastAPI/Pydantic 2/pydantic-settings, NiceGUI, Uvicorn, 
 
 ## 5. Modelo de domínio e invariantes
 
-**Mesa** é local físico; **sessão de mesa** é atendimento delimitado com identificador próprio; **pedido** agrupa itens confirmados de uma sessão; **item** é unidade lógica com quantidade e snapshots; **ticket** é trabalho de um setor com subconjunto de itens (um item tem exatamente uma rota principal no MVP); **notificação** registra um aviso para usuário; **job de impressão** registra intenção de enviar bytes; **outbox** registra efeito pós-commit. `order.created` significa persistido, e `RECEIVED` significa roteado ao setor, não impresso. Se item não exigir preparo, configurá-lo para setor `EXPEDICAO` e manter uma trilha uniforme, ou definir explicitamente fluxo especial em ADR posterior.
+**Mesa** é local físico; **sessão de mesa** é atendimento delimitado com identificador próprio; **pedido** agrupa itens confirmados de uma sessão; **item** é unidade lógica com quantidade e snapshots; **ticket** é trabalho de um setor com subconjunto de itens (um item tem exatamente uma rota principal no MVP); **notificação** registra um aviso para usuário; **job de impressão** registra intenção de enviar bytes; **outbox** registra efeito pós-commit. `order.created` significa persistido, e `RECEIVED` significa roteado ao setor, não impresso. Se item não exigir preparo, configurá-lo para um setor operacional compatível, mantendo trilha uniforme, ou definir explicitamente fluxo especial em ADR posterior.
 
 Invariantes: uma sessão ativa por mesa; um responsável exclusivo ativo por sessão; pedidos só em sessão `OPEN`; preço e configuração de opções recalculados dentro da transação; quantidades inteiras 1..99 no MVP; dinheiro não negativo em centavos; exclusões históricas proibidas; estados/horários só avançam por comandos autorizados; item/ticket de mesmo pedido e setor; agregado READY somente quando todos os itens não cancelados estão READY ou DELIVERED; pedido DELIVERED quando todos os itens não cancelados estão DELIVERED; pedido CANCELLED quando todos os itens estão CANCELLED; se houver mistura, mostrar estado derivado `PARTIAL` na UI, sem persistir estado agregado contraditório. Um pedido integralmente cancelado não integra tempos de entrega.
 
@@ -123,7 +123,7 @@ Operações que afetem mais de um item alteram todos os itens elegíveis **na me
 ### 5.2 Fluxo transacional de criação
 
 1. API autentica sessão, verifica `orders:create`, valida formato e chave `Idempotency-Key` UUID/ULID gerada pelo cliente para esta intenção.
-2. Canonicaliza payload (campos ordenados, identificadores/quantidades/opções/observações normalizadas), calcula hash com contexto de rota, ator e restaurante. Dentro de transação de escrita `BEGIN IMMEDIATE` configurada/testada para o driver escolhido, tenta reservar a chave em `(restaurant_id, actor_id, operation, key)`; colisão aguarda/retorna resultado já persistido ou 409 se hash difere.
+2. Canonicaliza payload (campos ordenados, identificadores/quantidades/opções/observações normalizadas), calcula hash com contexto de rota, ator e restaurante. Dentro de transação PostgreSQL curta, tenta reservar a chave em `(restaurant_id, actor_id, operation, key)`; colisão retorna resultado já persistido ou 409 se hash difere.
 3. Reconsulta sessão OPEN e permissão de atuar nela; carrega produtos, disponibilidade, grupos de opção e rota, verifica revisão corrente; valida mínimos/máximos e valores; cria snapshots de nome/preço/opção e calcula total em centavos com aritmética inteira.
 4. Insere pedido, itens, opções, tickets por setor e associação de itens, eventos iniciais, outbox de notificação/roteamento e intenções de impressão de modo idempotente; grava a resposta HTTP serializada na linha de idempotência. Um único commit.
 5. Só após commit devolve 201 e sinaliza worker/WS. Impressora ou socket indisponível não reverte o pedido. Falha antes do commit não confirma nada; falha de rede após commit é resolvida repetindo mesma chave e payload ou consultando a chave.
@@ -132,7 +132,7 @@ O servidor não aceita `unit_price`, `total`, `actor_id`, `restaurant_id`, `stat
 
 ## 6. Esquema relacional inicial
 
-Convenções: SQLite `TEXT` para UUID/ULID e UTC em ISO-8601 com offset `Z` normalizado (ou inteiro microssegundos UTC de forma uniforme), `INTEGER` para booleano 0/1 e centavos, `TEXT` com `CHECK` para enums, `JSON` serializado como `TEXT` com `json_valid` se JSON1 estiver disponível na versão suportada. `id TEXT PRIMARY KEY` salvo tabelas de junção; `restaurant_id TEXT NOT NULL REFERENCES restaurants(id) ON DELETE RESTRICT` em toda tabela operacional. Campos `created_at`, `updated_at` quando relevantes; `version INTEGER NOT NULL DEFAULT 1` em agregados concorrentes. Índices B-tree com prefixos conforme filtros. Todos os FKs `RESTRICT/NO ACTION` por padrão; `CASCADE` somente em junções puramente configuráveis sem histórico. Nenhum delete físico de dados referenciados. Regras entre linhas, como FK composta de mesmo restaurante e total calculado, exigem constraints compostas/triggers ou validação transacional acompanhada de testes; não confiar apenas no código UI.
+Convenções PostgreSQL: UUID/ULID em `TEXT`, UTC em `TIMESTAMPTZ`, `BOOLEAN` para flags, centavos em `INTEGER`, enums em `TEXT` com `CHECK` quando necessários e metadados em `JSONB`. `id TEXT PRIMARY KEY` salvo tabelas de junção; `restaurant_id TEXT NOT NULL REFERENCES restaurants(id) ON DELETE RESTRICT` em toda tabela operacional. Campos `created_at`, `updated_at` quando relevantes; `version INTEGER NOT NULL DEFAULT 1` em agregados concorrentes. Índices B-tree e parciais conforme filtros. Todos os FKs `RESTRICT/NO ACTION` por padrão; `CASCADE` somente em junções puramente configuráveis sem histórico. Nenhum delete físico de dados referenciados. Regras entre linhas, como FK composta de mesmo restaurante e total calculado, exigem constraints compostas/triggers ou validação transacional acompanhada de testes; não confiar apenas no código UI.
 
 | Tabela | Campos essenciais, vínculos e restrições | Índices e política |
 |---|---|---|
@@ -147,7 +147,7 @@ Convenções: SQLite `TEXT` para UUID/ULID e UTC em ISO-8601 com offset `Z` norm
 | `printers` | `id`, `restaurant_id`, `name`, `connection_type CHECK(TCP)`, `host`, `port CHECK(1..65535)`, `active`, `encoding`, `paper_width`, `timeout_ms`, `config_json`; validar host/IP permitido | `UNIQUE(restaurant_id,name)`; desativar, sem credenciais em claro |
 | `terminal_printers` | `terminal_id FK`, `printer_id FK`, `purpose`, `active`; PK `(terminal_id,printer_id,purpose)` | vínculos configuráveis; não determina sozinho rota da cozinha |
 | `station_printers` | `station_id FK kitchen_stations`, `printer_id FK printers`, `kind CHECK(TICKET/CONFERENCE)`, `active`; PK `(station_id,printer_id,kind)` | rota autoritativa de impressão de setor; mesmo restaurante; desativação lógica do vínculo |
-| `kitchen_stations` | `id`, `restaurant_id`, `code`, `name`, `active`, `target_seconds NULL`; `EXPEDICAO` se necessário | `UNIQUE(restaurant_id,code)`; desativar |
+| `kitchen_stations` | `id`, `restaurant_id`, `code`, `name`, `active`, `target_seconds NULL`; `COZINHA` e `BAR` no bootstrap | `UNIQUE(restaurant_id,code)`; desativar |
 | `product_groups` | `id`, `restaurant_id`, `parent_id FK product_groups NULL`, `name`, `sort_order`, `active`; máximo um nível de subgrupo no MVP | `UNIQUE(restaurant_id,parent_id,name)` exige índice especial para `parent_id IS NULL`; impedir ciclos e terceiro nível |
 | `products` | `id`, `restaurant_id`, `group_id FK`, `name`, `description`, `image_path NULL`, `price_cents CHECK>=0`, `availability CHECK(ACTIVE/SOLD_OUT/HIDDEN)`, `unavailable_reason NULL`, `sort_order`, `station_id FK`, `active`, `version`; horário programado fica fora do MVP | `(restaurant_id,group_id,availability,sort_order)`, nome para busca; desativar |
 | `option_groups` | `id`, `restaurant_id`, `name`, `min_select`, `max_select`, `allow_quantity`, `active`; `0<=min<=max` | `UNIQUE(restaurant_id,name)`; RESTRICT em históricos |
@@ -172,7 +172,7 @@ Convenções: SQLite `TEXT` para UUID/ULID e UTC em ISO-8601 com offset `Z` norm
 
 **Ajuste obrigatório de desenho:** se a implementação decidir manter `product_station_routes`, remover `products.station_id` como origem de rota ou usá-lo somente como projeção derivada comprovada; a escolha inicial recomendada é `products.station_id`. `print_jobs` podem ser criados na transação do pedido ou a partir da outbox, nunca por ambos sem `dedupe_key` determinística (`ticket_id:printer_id:kind:v1`). `notifications` seguem a mesma regra. `auth_sessions` e estado de entregas requerem migração inicial junto ao esquema proposto.
 
-SQLite constraints exemplares (adaptar à migração real):
+Constraints PostgreSQL exemplares:
 
 ```sql
 CREATE UNIQUE INDEX ux_open_session_per_table
@@ -183,7 +183,7 @@ CREATE INDEX ix_kds_active
   ON kitchen_tickets(station_id, state, created_at, id);
 ```
 
-Para `NULL` em unicidade de grupo raiz, usar dois índices parciais: `(restaurant_id,name)` onde `parent_id IS NULL` e `(restaurant_id,parent_id,name)` onde `parent_id IS NOT NULL`. Regras de mesmo restaurante podem ser reforçadas por FKs compostas `(restaurant_id,id)` com `UNIQUE(restaurant_id,id)` em cada pai. Índices de relatórios devem ser verificados com `EXPLAIN QUERY PLAN` em base representativa; evitar índice para toda coluna. Migrações Alembic versionadas, `PRAGMA foreign_keys=ON` por conexão, `busy_timeout` configurado, `journal_mode=WAL` verificado na inicialização e `synchronous=FULL` para priorizar durabilidade no piloto (medir latência; mudança requer ADR). Configurar transações explícitas no driver SQLAlchemy/SQLite e testar `BEGIN IMMEDIATE` efetivo, inclusive rollback e dois escritores. Não armazenar banco em compartilhamento de rede.
+Para `NULL` em unicidade de grupo raiz, usar dois índices parciais: `(restaurant_id,name)` onde `parent_id IS NULL` e `(restaurant_id,parent_id,name)` onde `parent_id IS NOT NULL`. Regras de mesmo restaurante podem ser reforçadas por FKs compostas `(restaurant_id,id)` com `UNIQUE(restaurant_id,id)` em cada pai. Índices de relatórios devem ser verificados com `EXPLAIN (ANALYZE, BUFFERS)` em base representativa; evitar índice para toda coluna. Migrações Alembic versionadas, pool limitado com `pool_pre_ping`, transações curtas e níveis de isolamento padrão do PostgreSQL devem ser validados com corrida de dois escritores e rollback. Não expor ou armazenar o banco em compartilhamento de rede.
 
 ## 7. Contratos HTTP v1
 
@@ -256,7 +256,7 @@ Definição: `options_total_cents` é **por unidade** (400), `line_total_cents =
 {"error":{"code":"CONFLICT_STATE","message":"O item já mudou de estado.","details":{"current_status":"READY","current_version":4}},"request_id":"req_01"}
 ```
 
-400 formato/protocolo, 401 autenticação, 403 permissão/escopo, 404 recurso não existente (evitar vazamento quando indicado), 409 conflito de estado/idempotência, 412 versão `If-Match`, 413 upload, 422 validação, 429 limite de tentativas, 503 indisponibilidade temporária/`SQLITE_BUSY` após retentativa limitada. Nunca devolver stack trace, senha, hash, IP de impressora para papel sem permissão. `Retry-After` em 429/503 quando aplicável. `GET /orders` pode filtrar por chave de idempotência apenas para próprio autor e operação, sem expor chaves alheias.
+400 formato/protocolo, 401 autenticação, 403 permissão/escopo, 404 recurso não existente (evitar vazamento quando indicado), 409 conflito de estado/idempotência, 412 versão `If-Match`, 413 upload, 422 validação, 429 limite de tentativas, 503 indisponibilidade temporária de banco após retentativa limitada. Nunca devolver stack trace, senha, hash, IP de impressora para papel sem permissão. `Retry-After` em 429/503 quando aplicável. `GET /orders` pode filtrar por chave de idempotência apenas para próprio autor e operação, sem expor chaves alheias.
 
 ## 8. Tempo real, outbox e notificações
 
@@ -283,13 +283,13 @@ Jobs de impressão são gerados uma vez por ticket e rota ativa em `station_prin
 | Envio repetido | chave única + hash e resposta na mesma transação; retentativa da intenção original | mesmo pedido sem efeitos lógicos adicionais |
 | Produto esgota no envio | leitura após início da transação de escrita; versão/disponibilidade verificada no commit | 409 `PRODUCT_UNAVAILABLE`, rascunho preservado |
 | Dois cozinheiros concluem | `UPDATE ... WHERE version=? AND status IN (...)`, `command_id` único | um 200, outro replay ou 409, sem segundo aviso |
-| Transferência junto ao READY | serialização por escrita SQLite; destinatário resolvido dentro da transação READY | aviso vai a quem era responsável no ponto de serialização |
+| Transferência junto ao READY | transação PostgreSQL curta; destinatário resolvido dentro da transação READY | aviso vai a quem era responsável no ponto de serialização |
 | Worker reinicia no envio | lease e dedupe; estado UNCERTAIN para impressão ambígua | pedido permanece; revisão humana antes de reenvio arriscado |
 | Cancelamento e KDS | update condicional e evento persistido; KDS recarrega snapshot | item cancelado não pode depois virar READY |
 | Banco ocupado | busy timeout limitado, transações curtas e backoff controlado para comandos seguros | 503/Retry-After; UI nunca mostra confirmação prematura |
 | Wi-Fi cai após commit | mesma chave e payload no retry; GET por ID/chave se resposta incerta | resposta original ou estado persistido |
 
-SQLite WAL admite leitores simultâneos, mas apenas um escritor; testar contenção no hardware alvo. Não usar `SELECT FOR UPDATE` como mecanismo de bloqueio em SQLite. Não compartilhar sessão SQLAlchemy entre tarefas; uma sessão por UoW/request. Requisições administrativas de imagens e relatórios devem evitar transações de leitura longas que impeçam checkpoint e aumentem WAL.
+PostgreSQL admite concorrência de leitores e escritores; testar contenção, bloqueios e p95 no hardware alvo. Usar atualização condicional por versão e, quando necessário, `SELECT FOR UPDATE` pontual, sem manter I/O externo sob lock. Não compartilhar sessão SQLAlchemy entre tarefas; uma sessão por UoW/request. Requisições administrativas de imagens e relatórios devem manter transações curtas.
 
 ## 10. Segurança detalhada
 
@@ -321,15 +321,15 @@ Relatórios: `overview`, `orders`, `tables` (mesa + sessão para evitar mistura)
 
 ## 12. Backup, recuperação e operação
 
-Backup consistente via API `sqlite3.Connection.backup()` para arquivo temporário no mesmo volume de destino, incluir imagens e configuração **sem** exportar segredos em claro para mídia insegura; manifesto com hash SHA-256, versão da aplicação/migração, zona, timestamp e lista de arquivos. Verificar `PRAGMA integrity_check` e `foreign_key_check` na cópia, compactar/encriptar se mídia removível, trocar arquivo temporário atomicamente e copiar a mídia separada. Agendar diário fora do pico; retenção proposta seção 4. Testar restauração mensal em ambiente isolado: parar serviço, preservar dados atuais, conferir hash, restaurar banco/imagens/config, aplicar somente migração compatível, verificar integridade/FK, iniciar e conferir pedido recente. Procedimento de falha de disco: substituir disco/host, instalar versão compatível, restaurar último backup validado, recuperar configuração TLS, resolver IP/nome, testar login, pedido simulado e impressora; comunicar janela de perda desde o último backup. RPO alvo inicial <=24 h e RTO alvo <=4 h **sujeitos a medição**, não garantia. Nobreak para servidor e rede reduz desligamentos abruptos; não cria alta disponibilidade.
+Backup consistente via `pg_dump` em formato customizado para arquivo temporário no mesmo volume de destino, incluir imagens e configuração **sem** exportar segredos em claro para mídia insegura; manifesto com hash SHA-256, versão da aplicação/migração, zona, timestamp e lista de arquivos. Verificar hash e restaurar periodicamente com `pg_restore` em banco isolado, compactar/encriptar se mídia removível, trocar arquivo temporário atomicamente e copiar a mídia separada. Agendar diário fora do pico; retenção proposta seção 4. Testar restauração mensal em ambiente isolado: preservar dados atuais, conferir hash, restaurar banco/imagens/config, aplicar somente migração compatível, iniciar e conferir pedido recente. Procedimento de falha de disco: substituir disco/host, instalar versão compatível, restaurar último backup validado, recuperar configuração TLS, resolver IP/nome, testar login, pedido simulado e impressora; comunicar janela de perda desde o último backup. RPO alvo inicial <=24 h e RTO alvo <=4 h **sujeitos a medição**, não garantia. Nobreak para servidor e rede reduz desligamentos abruptos; não cria alta disponibilidade.
 
 Implantação Linux recomendada: usuário dedicado, diretório `/var/lib/restaurant-pdv` e logs/config protegidos, serviço systemd com restart e limites, proxy TLS local, firewall LAN, reserva DHCP/DNS local, sincronização de relógio local/RTC confiável sem internet. Windows possível por serviço supervisionado com ACL e tarefa de backup; validar NiceGUI, drivers ESC/POS, path e atualização. Bootstrap gera chave de sessão/config segura e primeiro admin por console; cadastra setores, mesas, produtos e impressoras; imprime teste. Migração antes de versão nova: bloquear escritas, backup validado, executar Alembic em janela, health e smoke tests; rollback por pacote anterior + backup antes de migração incompatível. Nunca rodar downgrade destrutivo no banco ativo. Atualização preserva dados fora do diretório do código. Desinstalação não remove dados sem exportação/ação separada.
 
-Observabilidade local: logs estruturados JSON (`timestamp,level,request_id,actor_id pseudonimizado,action,resource_id,result,duration_ms`), rotação/retention, sem payload sensível; métricas de latência p50/p95, `SQLITE_BUSY`, tamanho WAL/disco, idade/quantidade FAILED/CLAIMED da outbox, jobs de impressão por estado, conexões WS, lag de eventos, backups verificados. `/health/live` só indica processo; `/health/ready` autorizado verifica DB leitura curta, esquema, espaço mínimo, worker e fila, devolve 503 se não apto. Alertas visíveis no painel administrativo local e exportação de diagnóstico saneado. Checkpoint WAL via política documentada e monitorada, sem apagar `-wal`/`-shm` manualmente enquanto banco está em uso.
+Observabilidade local: logs estruturados JSON (`timestamp,level,request_id,actor_id pseudonimizado,action,resource_id,result,duration_ms`), rotação/retention, sem payload sensível; métricas de latência p50/p95, conexões e locks PostgreSQL, espaço em disco, idade/quantidade FAILED/CLAIMED da outbox, jobs de impressão por estado, conexões WS, lag de eventos e backups verificados. `/health/live` só indica processo; `/health/ready` autorizado verifica DB leitura curta, esquema, espaço mínimo, worker e fila, devolve 503 se não apto. Alertas visíveis no painel administrativo local e exportação de diagnóstico saneado.
 
 ## 13. Testes e critérios de saída
 
-Unitários: preço em centavos incluindo opções negativas e quantidade, grupos min/max, disponibilidade, estados e agregação, permissão+escopo, métrica com tempos faltantes/transferências. Integração em **arquivo SQLite real com WAL e FK**, não apenas `:memory:`: índices parciais, triggers/constraints, Alembic upgrade de base vazia e versão anterior, rollback e concorrência entre conexões, idempotência com duas requisições, outbox/restart/lease, notificação no ponto de transferência, impressão simulada. API HTTPX: autenticação, CSRF, 401/403/409/412/422, limite payload, acesso cruzado, sessão expirada. Playwright: garçom em 360 px, KDS com tickets em múltiplas colunas/rolagem, dupla ação com confirmação e botão acessível, perda/reconexão de rede sem “sucesso” falso. Falha: impressora offline e timeout incerto, Wi-Fi após commit, processo encerrado entre commit e worker, lock SQLite, disco quase cheio, token revogado, evento duplicado.
+Unitários: preço em centavos incluindo opções negativas e quantidade, grupos min/max, disponibilidade, estados e agregação, permissão+escopo, métrica com tempos faltantes/transferências. Integração em **PostgreSQL real isolado**: índices parciais, constraints, Alembic upgrade de base vazia e versão anterior, rollback e concorrência entre conexões, idempotência com duas requisições, outbox/restart/lease, notificação no ponto de transferência, impressão simulada. API HTTPX: autenticação, CSRF, 401/403/409/412/422, limite payload, acesso cruzado, sessão expirada. Playwright: garçom em 360 px, KDS com tickets em múltiplas colunas/rolagem, dupla ação com confirmação e botão acessível, perda/reconexão de rede sem “sucesso” falso. Falha: impressora offline e timeout incerto, Wi-Fi após commit, processo encerrado entre commit e worker, lock de banco, disco quase cheio, token revogado, evento duplicado.
 
 Gate geral de toda fase: migration aplicada em base vazia e atualizada, lint/tipagem/testes relevantes verdes, revisão de autorização e limites de entrada, logs e mensagens de erro sem segredo, manual de operação atualizado, cenário feliz e pelo menos uma falha relevante reproduzidos, critérios da fase demonstrados. Sem testes que apenas espelhem implementação; demonstrar invariantes por cenários concorrentes e negativos.
 
@@ -337,7 +337,7 @@ Gate geral de toda fase: migration aplicada em base vazia e atualizada, lint/tip
 
 | Fase | Dependência, entrega e critério específico |
 |---|---|
-| 1 Fundação | Repositório, config, DB/migração, UoW, sessão, RBAC, CSRF, logs, health. Login/expiração/revogação e FK/WAL testados sem internet. |
+| 1 Fundação | Repositório, config, DB/migração PostgreSQL, UoW, sessão, RBAC, CSRF, logs, health. Login/expiração/revogação e integridade referencial testados sem internet. |
 | 2 Administração | Usuários, catálogo/opções, disponibilidade, mesas, terminais, setores/impressoras. Permissões negativas, preço e desativação preservando histórico. |
 | 3 PDV | Sessão, posse/transferência, pedido, snapshots, idempotência, consulta e UI móvel. Corrida de abertura/envio produz uma operação persistida. |
 | 4 KDS | Tickets por setor, transições por item, WS, reconexão, entrega/notificações. Reinício recupera tickets; conclusão separada de entrega. |
@@ -352,19 +352,34 @@ Cada fase produz PRs/unidades pequenas: migração+entidade+constraint; serviço
 | Risco | Mitigação e evidência necessária |
 |---|---|
 | Um servidor ou roteador falha | Nobreak, backup externo, procedimento de restauração e teste de falha |
-| SQLite satura sob escrita | Transações curtas, índices, medição RNF-007; migrar PostgreSQL só se medições justificarem |
+| Contenção PostgreSQL sob escrita | Transações curtas, índices, pool limitado e medição RNF-007; ajustar somente com evidência |
 | Impressora não confirma papel | Estados SENT/UNCERTAIN, painel de revisão e reimpressão auditada |
 | Certificado local causa atrito móvel | Provisionamento gerenciado e teste Android/iOS, rotação antes da expiração |
 | NiceGUI/UI perde estado ao reiniciar | Reconstruir tudo do backend e não escalar workers sem teste específico |
 | Tempo de preparo distorcido | Definições por item, marcação de início automático e N explícito |
-| Disco ou WAL cresce | Monitoramento, backups, leitura curta e checkpoint seguro |
+| Disco cresce | Monitoramento, backups, leitura curta e retenção controlada |
 | Funcionário compartilha credencial | Sessões individuais, revogação e auditoria, treinamento no piloto |
 
-ADRs iniciais: ADR-001 monólito local; ADR-002 SQLite WAL/transação de escrita explícita; ADR-003 centavos inteiros/snapshot; ADR-004 outbox ao menos uma vez; ADR-005 TLS local e sessão em cookie; ADR-006 ticket por setor e estado por item; ADR-007 implantação de processo único inicial. Reavaliar no piloto: performance real, modelos de impressora, política de retenção, certificados em dispositivos próprios, alvo de preparo e necessidade de múltiplas rotas por produto. Mudanças requerem evidência e revisão dos contratos relacionados.
+ADRs vigentes: ADR-001 monólito local; ADR-003 centavos inteiros/snapshot; ADR-004 outbox ao menos uma vez; ADR-005 TLS local e sessão em cookie; ADR-006 ticket por setor e estado por item; ADR-007 implantação supervisionada; ADR-008 PostgreSQL e preparação fiscal. Reavaliar no piloto: performance real, modelos de impressora, política de retenção, certificados em dispositivos próprios, alvo de preparo e necessidade de múltiplas rotas por produto. Mudanças requerem evidência e revisão dos contratos relacionados.
 
 ## 16. Instruções para o Codex
 
 Antes de mudar código, ler esta especificação e identificar RF/RNF, entidades, transições, endpoint e gate impactados. Respeitar exclusões, direção modular, autorização no backend, migrações e dinheiro inteiro. Não confiar em preço/estado/ator fornecido pela UI; não ignorar exceções nem fazer rede/impressão dentro de transação; preservar compatibilidade da API v1 ou versionar mudança. Para cada fatia: registrar decisão relevante, implementar constraint e caso de uso, testar fluxo feliz/negativo/corrida quando aplicável, atualizar contrato e operação, validar critérios antes de concluir. Em conflito entre requisito e implementação, corrigir a implementação ou propor ADR com justificativa antes de alterar o comportamento. Testar no hardware piloto antes de afirmar desempenho, compatibilidade de impressora ou disponibilidade.
+
+## 17. Emenda de arquitetura — 30/11/2026
+
+Esta revisão substitui as referências operacionais a SQLite/WAL por PostgreSQL
+local, conforme `docs/ADR-008-postgresql-and-fiscal-readiness.md`. Referências
+históricas a `PRAGMA`, `BEGIN IMMEDIATE`, checkpoint WAL e `SQLITE_BUSY` devem
+ser interpretadas como requisitos legados, não como critério de aceite atual.
+O novo critério é: migração Alembic compatível, pool limitado, integridade
+referencial, bloqueio/isolamento PostgreSQL quando necessário e backup
+`pg_dump` restaurado em banco isolado.
+
+NFC-e modelo 65 foi acrescentada como preparação de integração, sem alterar a
+proibição de transmitir documentos sem credenciamento, certificado, CSC, dados
+tributários, módulo de pagamentos e homologação oficial. Consulte
+`docs/FISCAL_NFCE_CE.md` antes de qualquer ativação.
 
 ### Glossário
 

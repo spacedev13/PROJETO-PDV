@@ -5,15 +5,18 @@ import json
 from collections import defaultdict
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import UTC, date, datetime
-from typing import Any
+from datetime import UTC, date, datetime, tzinfo
+from typing import Any, cast
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from pdv.models import (
     AuditLog,
     DiningTable,
+    KitchenStation,
     KitchenTicket,
     KitchenTicketItem,
     Notification,
@@ -24,11 +27,13 @@ from pdv.models import (
     OrderItem,
     OrderItemOption,
     OutboxEvent,
+    Printer,
     PrintJob,
     Product,
     ProductGroup,
     ProductOption,
     ProductOptionGroup,
+    Restaurant,
     StationPrinter,
     TableAssignment,
     TableSession,
@@ -37,6 +42,36 @@ from pdv.models import (
 )
 from pdv.schemas import CreateOrderCommand
 from pdv.security import Principal
+
+STATUS_LABELS = {
+    "OPEN": "Em atendimento",
+    "CLOSED": "Encerrado",
+    "RECEIVED": "Recebido",
+    "PREPARING": "Em preparo",
+    "READY": "Pronto",
+    "DELIVERED": "Entregue",
+    "CANCELLED": "Cancelado",
+    "PENDING": "Pendente",
+    "SENT": "Enviado",
+    "FAILED": "Falhou",
+    "UNCERTAIN": "Incerto",
+}
+
+
+def status_label(status: str) -> str:
+    return STATUS_LABELS.get(status, status)
+
+
+def restaurant_timezone(db: Session, restaurant_id: str) -> tzinfo:
+    restaurant = db.get(Restaurant, restaurant_id)
+    try:
+        return ZoneInfo(restaurant.timezone if restaurant else "UTC")
+    except ZoneInfoNotFoundError:
+        return UTC
+
+
+def as_utc(value: datetime) -> datetime:
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
 
 
 class DomainError(Exception):
@@ -55,10 +90,15 @@ def atomic(db: Session) -> Iterator[None]:
     """Serializa comandos de escrita no SQLite sem manter I/O externo na transação."""
     if db.in_transaction():
         db.rollback()
-    db.execute(text("BEGIN IMMEDIATE"))
+    db.execute(text("BEGIN IMMEDIATE" if db.get_bind().dialect.name == "sqlite" else "BEGIN"))
     try:
         yield
         db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise DomainError(
+            409, "CONCURRENT_WRITE", "A operação conflitou com outra alteração."
+        ) from exc
     except Exception:
         db.rollback()
         raise
@@ -195,7 +235,9 @@ def table_payload(db: Session, table: DiningTable) -> dict[str, Any]:
         "open_session": (
             {
                 "id": session.id,
+                "check_id": session.id,
                 "state": session.state,
+                "state_label": status_label(session.state),
                 "version": session.version,
                 "opened_at": iso(session.opened_at),
                 "consumption_total_cents": consumption_total_cents,
@@ -225,6 +267,7 @@ def serialize_item(db: Session, item: OrderItem) -> dict[str, Any]:
         "note": item.note,
         "station_id": item.station_id,
         "status": item.status,
+        "status_label": status_label(item.status),
         "version": item.version,
         "received_at": iso(item.received_at),
         "preparing_at": iso(item.preparing_at),
@@ -257,8 +300,10 @@ def serialize_order(db: Session, order: Order) -> dict[str, Any]:
     return {
         "id": order.id,
         "session_id": order.session_id,
+        "check_id": order.session_id,
         "created_by": order.created_by,
         "status": order.status,
+        "status_label": status_label(order.status),
         "total_cents": order.total_cents,
         "created_at": iso(order.created_at),
         "version": order.version,
@@ -295,6 +340,8 @@ def recalculate_order(db: Session, order: Order) -> None:
     items = list(db.scalars(select(OrderItem).where(OrderItem.order_id == order.id)))
     active = [item for item in items if item.status != "CANCELLED"]
     previous = order.status
+    previous_total = order.total_cents
+    order.total_cents = sum(item.line_total_cents for item in active)
     if not active:
         order.status = "CANCELLED"
     elif all(item.status == "DELIVERED" for item in active):
@@ -305,7 +352,7 @@ def recalculate_order(db: Session, order: Order) -> None:
         order.status = "PREPARING"
     else:
         order.status = "RECEIVED"
-    if order.status != previous:
+    if order.status != previous or order.total_cents != previous_total:
         order.version += 1
 
 
@@ -355,8 +402,75 @@ def open_table_session(
         audit(db, principal, "table_session.open", "table_session", table_session.id, request_id)
         return {
             "session_id": table_session.id,
+            "check_id": table_session.id,
             "state": "OPEN",
+            "state_label": status_label("OPEN"),
             "version": 1,
+            "assigned_to": principal.display_name,
+        }
+
+
+def create_check(
+    db: Session, principal: Principal, table_label: str, request_id: str
+) -> dict[str, Any]:
+    """Abre um novo check para uma mesa informada pelo garçom no atendimento."""
+    require_permission(principal, "tables:open")
+    normalized_label = table_label.strip()
+    with atomic(db):
+        table = db.scalar(
+            select(DiningTable).where(
+                DiningTable.restaurant_id == principal.restaurant_id,
+                func.lower(DiningTable.label) == normalized_label.lower(),
+            )
+        )
+        if table is None:
+            table = DiningTable(
+                restaurant_id=principal.restaurant_id,
+                label=normalized_label,
+                is_dynamic=True,
+            )
+            db.add(table)
+            db.flush()
+        elif db.scalar(
+            select(TableSession).where(
+                TableSession.table_id == table.id, TableSession.state == "OPEN"
+            )
+        ):
+            raise DomainError(409, "TABLE_ALREADY_OPEN", "Esta mesa já possui um check aberto.")
+        else:
+            table.active = True
+            table.is_dynamic = True
+
+        table_session = TableSession(
+            restaurant_id=principal.restaurant_id, table_id=table.id, opened_by=principal.user_id
+        )
+        db.add(table_session)
+        db.flush()
+        db.add(
+            TableAssignment(
+                session_id=table_session.id,
+                waiter_id=principal.user_id,
+                assigned_by=principal.user_id,
+            )
+        )
+        emit(
+            db,
+            principal,
+            "check.opened",
+            "table_session",
+            table_session.id,
+            {"table_id": table.id, "table_label": table.label},
+            f"check-opened:{table_session.id}",
+        )
+        audit(db, principal, "check.open", "table_session", table_session.id, request_id)
+        return {
+            "session_id": table_session.id,
+            "check_id": table_session.id,
+            "table_id": table.id,
+            "table_label": table.label,
+            "state": "OPEN",
+            "state_label": status_label("OPEN"),
+            "version": table_session.version,
             "assigned_to": principal.display_name,
         }
 
@@ -442,6 +556,15 @@ def create_order(
     require_permission(principal, "orders:create")
     request_hash = _request_hash(command)
     with atomic(db):
+        if db.get_bind().dialect.name == "postgresql":
+            db.execute(
+                text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+                {
+                    "key": (
+                        f"{principal.restaurant_id}:{principal.user_id}:create_order:{idempotency_key}"
+                    )
+                },
+            )
         prior = db.scalar(
             select(OrderIdempotencyKey).where(
                 OrderIdempotencyKey.restaurant_id == principal.restaurant_id,
@@ -472,6 +595,7 @@ def create_order(
         db.flush()
         preparation_started_at = utcnow()
         items_by_station: dict[str, list[OrderItem]] = defaultdict(list)
+        item_printers: dict[str, str | None] = {}
         for line in command.items:
             product = db.get(Product, line.product_id)
             if (
@@ -551,6 +675,14 @@ def create_order(
                 product_id=product.id,
                 product_name_snapshot=product.name,
                 group_name_snapshot=group.name,
+                fiscal_snapshot_json={
+                    "ncm": product.ncm,
+                    "cfop": product.cfop,
+                    "cst_csosn": product.cst_csosn,
+                    "origin": product.fiscal_origin,
+                    "unit": product.fiscal_unit,
+                    "cest": product.cest,
+                },
                 quantity=line.quantity,
                 unit_price_cents=product.price_cents,
                 options_total_cents=options_total,
@@ -576,6 +708,7 @@ def create_order(
                 )
             order.total_cents += item.line_total_cents
             items_by_station[item.station_id].append(item)
+            item_printers[item.id] = product.printer_id
         ticket_ids: list[str] = []
         for station_id, station_items in items_by_station.items():
             ticket = KitchenTicket(
@@ -608,22 +741,39 @@ def create_order(
                 {"order_id": order.id, "station_id": station_id},
                 f"ticket:{ticket.id}",
             )
+            jobs_by_printer: dict[str, list[OrderItem]] = defaultdict(list)
+            default_items: list[OrderItem] = []
+            for item in station_items:
+                item_printer = item_printers.get(item.id)
+                if item_printer:
+                    jobs_by_printer[item_printer].append(item)
+                else:
+                    default_items.append(item)
             for route in db.scalars(
                 select(StationPrinter).where(
                     StationPrinter.station_id == station_id, StationPrinter.active.is_(True)
                 )
             ):
+                if default_items:
+                    jobs_by_printer[route.printer_id].extend(default_items)
+            for printer_id, printable_items in jobs_by_printer.items():
+                printer = db.get(Printer, printer_id)
+                if printer is None or not printer.active:
+                    continue
                 db.add(
                     PrintJob(
                         restaurant_id=principal.restaurant_id,
                         ticket_id=ticket.id,
-                        printer_id=route.printer_id,
+                        printer_id=printer_id,
                         payload_snapshot_json={
                             "ticket_id": ticket.id,
                             "order_id": order.id,
-                            "items": [item.product_name_snapshot for item in station_items],
+                            "items": [
+                                f"{item.product_name_snapshot} x{item.quantity}"
+                                for item in printable_items
+                            ],
                         },
-                        dedupe_key=f"{ticket.id}:{route.printer_id}:{route.kind}:v1",
+                        dedupe_key=f"{ticket.id}:{printer_id}:v2",
                     )
                 )
         recalculate_order(db, order)
@@ -688,6 +838,7 @@ def ticket_payload(db: Session, ticket: KitchenTicket) -> dict[str, Any]:
         "order_id": order.id,
         "station_id": ticket.station_id,
         "state": ticket.state,
+        "state_label": status_label(ticket.state),
         "version": ticket.version,
         "created_at": iso(ticket.created_at),
         "started_at": iso(ticket.started_at),
@@ -919,19 +1070,29 @@ def cancel_item(
     request_id: str,
 ) -> dict[str, Any]:
     require_permission(principal, "orders:cancel")
+    if principal.role_code != "waiter_leader":
+        raise DomainError(
+            403,
+            "WAITER_LEADER_REQUIRED",
+            "O cancelamento de item é exclusivo do Garçom Líder.",
+        )
     with atomic(db):
         order = db.get(Order, order_id)
         item = db.get(OrderItem, item_id)
         if order is None or item is None or item.order_id != order.id:
             raise DomainError(404, "ORDER_ITEM_NOT_FOUND", "Item do pedido não encontrado.")
+        table_session = db.get(TableSession, order.session_id)
+        if table_session is None or table_session.restaurant_id != principal.restaurant_id:
+            raise DomainError(404, "SESSION_NOT_FOUND", "Check não encontrado.")
+        # O Garçom Líder pode cancelar em qualquer mesa do mesmo restaurante.
+        # A autorização por perfil foi validada antes da transação; exigir a
+        # atribuição da mesa aqui impediria o apoio operacional entre garçons.
         if item.version != expected_version:
             raise DomainError(
                 412, "VERSION_MISMATCH", "O item mudou.", {"current_version": item.version}
             )
         if item.status == "DELIVERED":
             raise DomainError(409, "CONFLICT_STATE", "Item entregue não pode ser cancelado.")
-        if item.status == "READY" and not is_manager(principal):
-            raise DomainError(403, "FORBIDDEN", "Item pronto exige cancelamento por gerente.")
         if item.status == "CANCELLED":
             return serialize_order(db, order)
         old_state = item.status
@@ -1015,8 +1176,269 @@ def overview(db: Session, principal: Principal, report_date: date | None = None)
             else 0
         ),
         "kitchen_cycle_seconds": {
+            "average": sum(completed) / len(completed) if completed else None,
             "p50": percentile(0.50),
             "p90": percentile(0.90),
             "p95": percentile(0.95),
         },
+    }
+
+
+def productivity_report(
+    db: Session, principal: Principal, report_date: date | None = None
+) -> dict[str, Any]:
+    """Indicadores operacionais possíveis sem folha, pagamentos ou estoque.
+
+    Os rótulos deixam claro que se tratam de pedidos registrados, não de receita recebida.
+    """
+    require_permission(principal, "reports:view")
+    timezone = restaurant_timezone(db, principal.restaurant_id)
+    selected_date = report_date or datetime.now(timezone).date()
+    orders = [
+        order
+        for order in db.scalars(select(Order).where(Order.restaurant_id == principal.restaurant_id))
+        if as_utc(order.created_at).astimezone(timezone).date() == selected_date
+    ]
+    order_ids = [order.id for order in orders]
+    items = (
+        list(db.scalars(select(OrderItem).where(OrderItem.order_id.in_(order_ids))))
+        if order_ids
+        else []
+    )
+    sessions = [
+        session
+        for session in db.scalars(
+            select(TableSession).where(TableSession.restaurant_id == principal.restaurant_id)
+        )
+        if as_utc(session.opened_at).astimezone(timezone).date() == selected_date
+    ]
+    active_items = [item for item in items if item.status != "CANCELLED"]
+    product_mix: dict[tuple[str, str], dict[str, int]] = {}
+    for item in active_items:
+        key = (item.group_name_snapshot, item.product_name_snapshot)
+        row = product_mix.setdefault(
+            key,
+            {"quantity": 0, "registered_value_cents": 0},
+        )
+        row["quantity"] += item.quantity
+        row["registered_value_cents"] += item.line_total_cents
+    waiter_rows: dict[str, dict[str, Any]] = {}
+    for order in orders:
+        user = db.get(User, order.created_by)
+        row = waiter_rows.setdefault(
+            order.created_by,
+            {
+                "user_id": order.created_by,
+                "name": user.display_name if user else "Usuário removido",
+                "orders_registered": 0,
+                "registered_value_cents": 0,
+                "items_delivered": 0,
+            },
+        )
+        row["orders_registered"] += 1
+        if order.status != "CANCELLED":
+            row["registered_value_cents"] += order.total_cents
+    for item in active_items:
+        if item.delivered_at:
+            item_order = next(
+                (candidate for candidate in orders if candidate.id == item.order_id), None
+            )
+            if item_order and item_order.created_by in waiter_rows:
+                waiter_rows[item_order.created_by]["items_delivered"] += item.quantity
+    station_rows: dict[str, dict[str, Any]] = {}
+    for item in items:
+        station = db.get(KitchenStation, item.station_id)
+        row = station_rows.setdefault(
+            item.station_id,
+            {
+                "station_id": item.station_id,
+                "station_name": station.name if station else "Setor removido",
+                "items": 0,
+                "cancelled_items": 0,
+                "cycle_seconds": [],
+            },
+        )
+        row["items"] += item.quantity
+        if item.status == "CANCELLED":
+            row["cancelled_items"] += item.quantity
+        if item.ready_at and item.ready_at >= item.received_at:
+            cycles = cast(list[float], row["cycle_seconds"])
+            cycles.append((item.ready_at - item.received_at).total_seconds())
+
+    def median(values: list[float]) -> float | None:
+        if not values:
+            return None
+        ordered = sorted(values)
+        position = (len(ordered) - 1) * 0.5
+        lower, upper = int(position), min(int(position) + 1, len(ordered) - 1)
+        return ordered[lower] + (ordered[upper] - ordered[lower]) * (position - lower)
+
+    table_cycles = [
+        (as_utc(session.closed_at) - as_utc(session.opened_at)).total_seconds()
+        for session in sessions
+        if session.closed_at and as_utc(session.closed_at) >= as_utc(session.opened_at)
+    ]
+    return {
+        "definition_version": "v1",
+        "report_date": selected_date.isoformat(),
+        "summary": {
+            "checks_opened": len(sessions),
+            "checks_closed": sum(session.state == "CLOSED" for session in sessions),
+            "average_check_cents": (
+                sum(order.total_cents for order in orders if order.status != "CANCELLED")
+                // len(orders)
+                if orders
+                else 0
+            ),
+            "median_table_cycle_seconds": median(table_cycles),
+        },
+        "product_mix": [
+            {"group_name": group, "product_name": product, **row}
+            for (group, product), row in sorted(
+                product_mix.items(),
+                key=lambda item: item[1]["registered_value_cents"],
+                reverse=True,
+            )
+        ],
+        "waiters": sorted(
+            waiter_rows.values(), key=lambda row: row["registered_value_cents"], reverse=True
+        ),
+        "kitchen": [
+            {
+                "station_id": row["station_id"],
+                "station_name": row["station_name"],
+                "items": row["items"],
+                "cancellation_rate": row["cancelled_items"] / row["items"] if row["items"] else 0,
+                "median_cycle_seconds": median(row["cycle_seconds"]),
+            }
+            for row in station_rows.values()
+        ],
+    }
+
+
+def check_history_list(
+    db: Session, principal: Principal, report_date: date | None = None
+) -> list[dict[str, Any]]:
+    """Lista checks por data de abertura, ordenados pelo identificador do check."""
+    require_permission(principal, "reports:view")
+    timezone = restaurant_timezone(db, principal.restaurant_id)
+    selected_date = report_date or datetime.now(timezone).date()
+    sessions = list(
+        db.scalars(
+            select(TableSession)
+            .where(TableSession.restaurant_id == principal.restaurant_id)
+            .order_by(TableSession.id)
+        )
+    )
+    sessions = [
+        session
+        for session in sessions
+        if as_utc(session.opened_at).astimezone(timezone).date() == selected_date
+    ]
+    result: list[dict[str, Any]] = []
+    for session in sessions:
+        table = db.get(DiningTable, session.table_id)
+        orders = list(db.scalars(select(Order).where(Order.session_id == session.id)))
+        items = list(
+            db.scalars(
+                select(OrderItem)
+                .join(Order, Order.id == OrderItem.order_id)
+                .where(Order.session_id == session.id)
+            )
+        )
+        result.append(
+            {
+                "check_id": session.id,
+                "table_label": table.label if table else "?",
+                "state": session.state,
+                "state_label": status_label(session.state),
+                "opened_at": iso(session.opened_at),
+                "closed_at": iso(session.closed_at),
+                "total_cents": sum(
+                    order.total_cents for order in orders if order.status != "CANCELLED"
+                ),
+                "orders_count": len(orders),
+                "items_count": len(items),
+                "cancelled_items_count": sum(item.status == "CANCELLED" for item in items),
+            }
+        )
+    return result
+
+
+def check_history_detail(db: Session, principal: Principal, check_id: str) -> dict[str, Any]:
+    require_permission(principal, "reports:view")
+    table_session = db.get(TableSession, check_id)
+    if table_session is None or table_session.restaurant_id != principal.restaurant_id:
+        raise DomainError(404, "CHECK_NOT_FOUND", "Check não encontrado.")
+    table = db.get(DiningTable, table_session.table_id)
+    orders = list(
+        db.scalars(select(Order).where(Order.session_id == check_id).order_by(Order.created_at))
+    )
+    order_ids = [order.id for order in orders]
+    item_ids = [
+        item.id
+        for order in orders
+        for item in db.scalars(select(OrderItem).where(OrderItem.order_id == order.id))
+    ]
+    timeline: list[dict[str, Any]] = []
+    if order_ids:
+        for event in db.scalars(
+            select(OrderEvent)
+            .where(OrderEvent.order_id.in_(order_ids))
+            .order_by(OrderEvent.occurred_at)
+        ):
+            actor = db.get(User, event.actor_id) if event.actor_id else None
+            timeline.append(
+                {
+                    "id": event.id,
+                    "at": iso(event.occurred_at),
+                    "type": event.event_type,
+                    "description": {
+                        "order.created": "Pedido lançado",
+                        "kitchen.ticket_started": "Preparo iniciado",
+                        "kitchen.item_ready": "Item pronto",
+                        "order.delivered": "Item entregue",
+                        "order.cancelled": "Item cancelado",
+                    }.get(event.event_type, event.event_type),
+                    "old_state_label": status_label(event.old_state) if event.old_state else None,
+                    "new_state_label": status_label(event.new_state) if event.new_state else None,
+                    "actor": actor.display_name if actor else None,
+                    "reason": event.metadata_json.get("reason"),
+                }
+            )
+    target_ids = [check_id, *order_ids, *item_ids]
+    for record in db.scalars(
+        select(AuditLog)
+        .where(
+            AuditLog.restaurant_id == principal.restaurant_id, AuditLog.target_id.in_(target_ids)
+        )
+        .order_by(AuditLog.at)
+    ):
+        actor = db.get(User, record.actor_id) if record.actor_id else None
+        timeline.append(
+            {
+                "id": record.id,
+                "at": iso(record.at),
+                "type": record.action,
+                "description": {
+                    "check.open": "Check aberto",
+                    "table_session.open": "Check aberto",
+                    "table_session.close": "Check encerrado",
+                    "table_session.transfer": "Responsável alterado",
+                    "order_item.cancel": "Item cancelado",
+                }.get(record.action, record.action),
+                "actor": actor.display_name if actor else None,
+                "reason": record.reason,
+            }
+        )
+    timeline.sort(key=lambda event: event["at"] or "")
+    return {
+        "check_id": check_id,
+        "table_label": table.label if table else "?",
+        "state": table_session.state,
+        "state_label": status_label(table_session.state),
+        "opened_at": iso(table_session.opened_at),
+        "closed_at": iso(table_session.closed_at),
+        "orders": [serialize_order(db, order) for order in orders],
+        "events": timeline,
     }

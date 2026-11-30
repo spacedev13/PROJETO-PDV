@@ -1,0 +1,85 @@
+name: clickpdv
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: pdv
+      POSTGRES_USER: pdv_app
+      POSTGRES_PASSWORD: ${PDV_POSTGRES_PASSWORD:?Defina PDV_POSTGRES_PASSWORD fora do repositório}
+      POSTGRES_INITDB_ARGS: --data-checksums --auth-host=scram-sha-256
+    volumes:
+      - type: bind
+        source: ${PDV_HOST_DATA_DIR:?Defina PDV_HOST_DATA_DIR fora do repositório}/postgres
+        target: /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U pdv_app -d pdv"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks: [pdv-backend]
+
+  pdv:
+    build: .
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 30s
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PDV_DATABASE_URL: postgresql+psycopg://pdv_app:${PDV_POSTGRES_PASSWORD}@postgres:5432/pdv
+      PDV_DATA_DIR: /var/lib/pdv
+      PDV_SECURE_COOKIES: "true"
+      PDV_ALLOWED_ORIGINS: https://${PDV_PUBLIC_HOST:-clickpdv.local}
+      PDV_TRUSTED_PROXY_IPS: 172.30.0.0/24
+    volumes:
+      - type: bind
+        source: ${PDV_HOST_DATA_DIR:?Defina PDV_HOST_DATA_DIR fora do repositório}/pdv
+        target: /var/lib/pdv
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777,noexec,nosuid,size=64m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test:
+        ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/api/v1/health/live', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 8
+      start_period: 30s
+    networks: [pdv-proxy, pdv-backend]
+
+  caddy:
+    image: caddy:2.10-alpine
+    restart: unless-stopped
+    depends_on:
+      pdv:
+        condition: service_healthy
+    environment:
+      PDV_PUBLIC_HOST: ${PDV_PUBLIC_HOST:-clickpdv.local}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - type: bind
+        source: ${PDV_HOST_DATA_DIR:?Defina PDV_HOST_DATA_DIR fora do repositório}/caddy-data
+        target: /data
+      - type: bind
+        source: ${PDV_HOST_DATA_DIR:?Defina PDV_HOST_DATA_DIR fora do repositório}/caddy-config
+        target: /config
+    networks: [pdv-proxy]
+
+networks:
+  pdv-proxy:
+    internal: false
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
+  pdv-backend:
+    internal: true

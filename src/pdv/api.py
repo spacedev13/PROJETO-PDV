@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import ipaddress
-from datetime import date
+from datetime import UTC, date, datetime
 from typing import Annotated, Any, cast
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Cookie, Depends, File, Form, Header, Request, Response, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
@@ -10,8 +11,11 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from pdv.backup import create_backup, sha256, verify_backup_file
 from pdv.config import settings
+from pdv.connectivity import internet_available
 from pdv.db import get_db
+from pdv.fiscal import build_draft, fiscal_readiness, require_transmission_enabled
 from pdv.media import (
     delete_product_image,
     image_media_type,
@@ -19,9 +23,13 @@ from pdv.media import (
     save_product_image,
 )
 from pdv.models import (
+    AllowedDevice,
     AuditLog,
     AuthSession,
+    BackupRecord,
     DiningTable,
+    FiscalDocument,
+    FiscalSettings,
     KitchenStation,
     KitchenTicket,
     Notification,
@@ -43,7 +51,11 @@ from pdv.models import (
 )
 from pdv.schemas import (
     CancelCommand,
+    CheckCommand,
     CreateOrderCommand,
+    DeviceCommand,
+    FiscalCancellationCommand,
+    FiscalSettingsCommand,
     GroupCommand,
     KitchenCommand,
     LoginCommand,
@@ -81,10 +93,14 @@ from pdv.services import (
     atomic,
     audit,
     cancel_item,
+    check_history_detail,
+    check_history_list,
+    create_check,
     create_order,
     deliver_item,
     open_table_session,
     overview,
+    productivity_report,
     ready_ticket_item,
     require_permission,
     require_session_scope,
@@ -127,10 +143,24 @@ PrincipalDep = Annotated[Principal, Depends(principal_from_request)]
 
 def csrf(request: Request, principal: PrincipalDep) -> None:
     origin = request.headers.get("origin")
-    if origin and origin.rstrip("/") not in settings.origin_set:
+    if origin and not origin_allowed(origin):
         raise DomainError(403, "ORIGIN_FORBIDDEN", "Origem não autorizada.")
     if not valid_csrf(principal, request.headers.get("x-csrf-token")):
         raise DomainError(403, "CSRF_INVALID", "Token CSRF inválido.")
+
+
+def require_admin(principal: Principal) -> None:
+    if principal.role_code != "admin":
+        raise DomainError(403, "ADMIN_REQUIRED", "Esta operação é exclusiva de administrador.")
+
+
+def origin_allowed(origin: str) -> bool:
+    normalized = origin.rstrip("/")
+    if normalized in settings.origin_set:
+        return True
+    parsed = urlsplit(normalized)
+    host = parsed.hostname
+    return parsed.scheme == "http" and host is not None and _private_or_loopback(host)
 
 
 def role_payload(role: Role) -> dict[str, Any]:
@@ -174,9 +204,7 @@ def ensure_active_admin_remains(
     next_active: bool,
     next_role: Role | None,
 ) -> None:
-    keeps_admin_access = bool(
-        next_active and next_role and "users:manage" in next_role.permissions
-    )
+    keeps_admin_access = bool(next_active and next_role and "users:manage" in next_role.permissions)
     if not is_active_admin(db, user) or keeps_admin_access:
         return
     remaining = db.scalars(
@@ -223,11 +251,14 @@ def product_payload(db: Session, product: Product) -> dict[str, Any]:
                 ],
             }
         )
+    printer = db.get(Printer, product.printer_id) if product.printer_id else None
     return {
         "id": product.id,
         "group_id": product.group_id,
         "group_name": group.name if group else "",
         "station_id": product.station_id,
+        "printer_id": product.printer_id,
+        "printer_name": printer.name if printer else None,
         "name": product.name,
         "description": product.description,
         "image_url": f"/api/v1/products/{product.id}/image?v={product.version}"
@@ -235,6 +266,12 @@ def product_payload(db: Session, product: Product) -> dict[str, Any]:
         else None,
         "price_cents": product.price_cents,
         "availability": product.availability,
+        "ncm": product.ncm,
+        "cfop": product.cfop,
+        "cst_csosn": product.cst_csosn,
+        "fiscal_origin": product.fiscal_origin,
+        "fiscal_unit": product.fiscal_unit,
+        "cest": product.cest,
         "unavailable_reason": product.unavailable_reason,
         "active": product.active,
         "version": product.version,
@@ -413,6 +450,7 @@ def patch_user(
             or user.deleted_at is not None
         ):
             raise DomainError(404, "USER_NOT_FOUND", "Usuário não encontrado.")
+        role_changed = bool(command.role_id and command.role_id != user.role_id)
         if command.role_id:
             role = db.get(Role, command.role_id)
             if role is None or role.restaurant_id != principal.restaurant_id or not role.active:
@@ -433,6 +471,7 @@ def patch_user(
             user.display_name = command.display_name
         if command.active is not None:
             user.active = command.active
+        if command.active is not None or role_changed:
             user.credential_version += 1
             revoke_user_sessions(db, user.id)
         audit(
@@ -442,7 +481,7 @@ def patch_user(
             "user",
             user.id,
             request_id(request),
-            safe_diff={"active": user.active},
+            safe_diff={"active": user.active, "role_id": user.role_id},
         )
         payload = user_payload(db, user)
     return envelope(request, payload)
@@ -702,6 +741,14 @@ def create_product(
             or station.restaurant_id != principal.restaurant_id
         ):
             raise DomainError(422, "INVALID_PRODUCT_REFERENCE", "Grupo ou setor inválido.")
+        if command.printer_id:
+            printer = db.get(Printer, command.printer_id)
+            if (
+                printer is None
+                or printer.restaurant_id != principal.restaurant_id
+                or not printer.active
+            ):
+                raise DomainError(422, "INVALID_PRINTER", "Impressora do item inválida.")
         product = Product(
             restaurant_id=principal.restaurant_id, **command.model_dump(exclude={"option_groups"})
         )
@@ -747,8 +794,16 @@ def patch_product(
             station = db.get(KitchenStation, command.station_id)
             if station is None or station.restaurant_id != principal.restaurant_id:
                 raise DomainError(422, "INVALID_KITCHEN_STATION", "Setor de cozinha inválido.")
+        if command.printer_id:
+            printer = db.get(Printer, command.printer_id)
+            if (
+                printer is None
+                or printer.restaurant_id != principal.restaurant_id
+                or not printer.active
+            ):
+                raise DomainError(422, "INVALID_PRINTER", "Impressora do item inválida.")
         for field, value in command.model_dump(
-            exclude={"expected_version"}, exclude_none=True
+            exclude={"expected_version"}, exclude_unset=True
         ).items():
             setattr(product, field, value)
         product.version += 1
@@ -918,6 +973,33 @@ def create_table_session(
     return envelope(request, open_table_session(db, principal, table_id, request_id(request)), 201)
 
 
+@router.get("/checks/active")
+def list_active_checks(request: Request, principal: PrincipalDep, db: Db) -> Response:
+    require_permission(principal, "tables:view")
+    tables = db.scalars(
+        select(DiningTable)
+        .join(TableSession, TableSession.table_id == DiningTable.id)
+        .where(
+            DiningTable.restaurant_id == principal.restaurant_id,
+            TableSession.state == "OPEN",
+        )
+        .order_by(TableSession.opened_at)
+    )
+    return envelope(request, [table_payload(db, table) for table in tables])
+
+
+@router.post("/checks", status_code=201)
+def create_check_endpoint(
+    request: Request, command: CheckCommand, principal: PrincipalDep, db: Db
+) -> Response:
+    csrf(request, principal)
+    return envelope(
+        request,
+        create_check(db, principal, command.table_label, request_id(request)),
+        201,
+    )
+
+
 @router.get("/table-sessions/{session_id}")
 def get_table_session(
     request: Request, session_id: str, principal: PrincipalDep, db: Db
@@ -926,6 +1008,7 @@ def get_table_session(
     if table_session is None or table_session.restaurant_id != principal.restaurant_id:
         raise DomainError(404, "SESSION_NOT_FOUND", "Sessão não encontrada.")
     require_session_scope(db, principal, table_session, "tables:view")
+    table = db.get(DiningTable, table_session.table_id)
     orders = db.scalars(
         select(Order).where(Order.session_id == session_id).order_by(Order.created_at.desc())
     )
@@ -933,7 +1016,10 @@ def get_table_session(
         request,
         {
             "id": table_session.id,
+            "check_id": table_session.id,
+            "table_label": table.label if table else "?",
             "state": table_session.state,
+            "state_label": "Em atendimento" if table_session.state == "OPEN" else "Encerrado",
             "version": table_session.version,
             "orders": [serialize_order(db, order) for order in orders],
         },
@@ -957,12 +1043,41 @@ def transfer_session(
     return envelope(request, data)
 
 
+@router.get("/table-sessions/{session_id}/assignees")
+def transfer_assignees(
+    request: Request, session_id: str, principal: PrincipalDep, db: Db
+) -> Response:
+    table_session = db.get(TableSession, session_id)
+    if table_session is None or table_session.restaurant_id != principal.restaurant_id:
+        raise DomainError(404, "SESSION_NOT_FOUND", "Sessão não encontrada.")
+    require_session_scope(db, principal, table_session, "tables:transfer")
+    users = db.scalars(
+        select(User).where(
+            User.restaurant_id == principal.restaurant_id,
+            User.active.is_(True),
+            User.deleted_at.is_(None),
+        ).order_by(User.display_name)
+    )
+    eligible = [
+        user_payload(db, user)
+        for user in users
+        if (role := db.get(Role, user.role_id)) and "tables:view" in role.permissions
+    ]
+    return envelope(request, eligible)
+
+
 @router.post("/table-sessions/{session_id}/close")
 def close_session(
     request: Request, session_id: str, command: VersionCommand, principal: PrincipalDep, db: Db
 ) -> Response:
     csrf(request, principal)
     require_permission(principal, "tables:close")
+    if not internet_available():
+        raise DomainError(
+            409,
+            "INTERNET_REQUIRED",
+            "O fechamento exige conexão com a internet para a comunicação fiscal.",
+        )
     with atomic(db):
         table_session = db.get(TableSession, session_id)
         if table_session is None or table_session.restaurant_id != principal.restaurant_id:
@@ -984,6 +1099,9 @@ def close_session(
         table_session.closed_at = utcnow()
         table_session.closed_by = principal.user_id
         table_session.version += 1
+        table = db.get(DiningTable, table_session.table_id)
+        if table and table.is_dynamic:
+            table.active = False
         audit(
             db,
             principal,
@@ -994,7 +1112,9 @@ def close_session(
         )
         payload = {
             "id": table_session.id,
+            "check_id": table_session.id,
             "state": table_session.state,
+            "state_label": "Encerrado",
             "version": table_session.version,
         }
     return envelope(request, payload)
@@ -1214,7 +1334,7 @@ def _private_or_loopback(host: str) -> bool:
 
 @router.get("/printers")
 def list_printers(request: Request, principal: PrincipalDep, db: Db) -> Response:
-    require_permission(principal, "printers:view")
+    require_admin(principal)
     printers = db.scalars(
         select(Printer)
         .where(Printer.restaurant_id == principal.restaurant_id)
@@ -1236,12 +1356,26 @@ def list_printers(request: Request, principal: PrincipalDep, db: Db) -> Response
     )
 
 
+@router.get("/printers/selectable")
+def list_selectable_printers(request: Request, principal: PrincipalDep, db: Db) -> Response:
+    # Retorna somente identificador e nome, necessários para a leitura do
+    # catálogo. Endereços e configuração das impressoras continuam restritos
+    # aos administradores no endpoint administrativo.
+    require_permission(principal, "products:read")
+    printers = db.scalars(
+        select(Printer)
+        .where(Printer.restaurant_id == principal.restaurant_id, Printer.active.is_(True))
+        .order_by(Printer.name)
+    )
+    return envelope(request, [{"id": printer.id, "name": printer.name} for printer in printers])
+
+
 @router.post("/printers", status_code=201)
 def create_printer(
     request: Request, command: PrinterCommand, principal: PrincipalDep, db: Db
 ) -> Response:
     csrf(request, principal)
-    require_permission(principal, "printers:configure")
+    require_admin(principal)
     if not _private_or_loopback(command.host):
         raise DomainError(
             422, "PRINTER_HOST_FORBIDDEN", "Impressora deve usar endereço local permitido."
@@ -1272,7 +1406,7 @@ def create_station_printer_route(
     db: Db,
 ) -> Response:
     csrf(request, principal)
-    require_permission(principal, "printers:configure")
+    require_admin(principal)
     with atomic(db):
         station = db.get(KitchenStation, station_id)
         printer = db.get(Printer, command.printer_id)
@@ -1311,7 +1445,7 @@ def create_station_printer_route(
 @router.post("/printers/{printer_id}/test", status_code=202)
 def test_printer(request: Request, printer_id: str, principal: PrincipalDep, db: Db) -> Response:
     csrf(request, principal)
-    require_permission(principal, "printers:configure")
+    require_admin(principal)
     with atomic(db):
         printer = db.get(Printer, printer_id)
         if printer is None or printer.restaurant_id != principal.restaurant_id:
@@ -1332,6 +1466,150 @@ def test_printer(request: Request, printer_id: str, principal: PrincipalDep, db:
         audit(db, principal, "printer.test", "print_job", job.id, request_id(request))
         payload = {"id": job.id, "status": job.status}
     return envelope(request, payload, 202)
+
+
+@router.get("/devices")
+def list_devices(request: Request, principal: PrincipalDep, db: Db) -> Response:
+    require_admin(principal)
+    devices = db.scalars(
+        select(AllowedDevice)
+        .where(AllowedDevice.restaurant_id == principal.restaurant_id)
+        .order_by(AllowedDevice.label)
+    )
+    return envelope(
+        request,
+        [
+            {
+                "id": device.id,
+                "label": device.label,
+                "ip_address": device.ip_address,
+                "active": device.active,
+                "created_at": device.created_at.isoformat(),
+            }
+            for device in devices
+        ],
+    )
+
+
+@router.post("/devices", status_code=201)
+def create_device(
+    request: Request, command: DeviceCommand, principal: PrincipalDep, db: Db
+) -> Response:
+    csrf(request, principal)
+    require_admin(principal)
+    try:
+        address = ipaddress.ip_address(command.ip_address)
+    except ValueError as exc:
+        raise DomainError(
+            422, "INVALID_DEVICE_IP", "Informe um endereço IPv4 ou IPv6 válido."
+        ) from exc
+    if not address.is_private and not address.is_loopback:
+        raise DomainError(
+            422, "DEVICE_IP_FORBIDDEN", "Cadastre somente IPs privados da rede local."
+        )
+    with atomic(db):
+        device = AllowedDevice(
+            restaurant_id=principal.restaurant_id,
+            label=command.label,
+            ip_address=str(address),
+        )
+        db.add(device)
+        try:
+            db.flush()
+        except IntegrityError as exc:
+            raise DomainError(409, "DEVICE_CONFLICT", "Este IP já está cadastrado.") from exc
+        audit(db, principal, "device.create", "allowed_device", device.id, request_id(request))
+        payload = {
+            "id": device.id,
+            "label": device.label,
+            "ip_address": device.ip_address,
+            "active": True,
+        }
+    return envelope(request, payload, 201)
+
+
+@router.patch("/devices/{device_id}")
+def patch_device(request: Request, device_id: str, principal: PrincipalDep, db: Db) -> Response:
+    csrf(request, principal)
+    require_admin(principal)
+    with atomic(db):
+        device = db.get(AllowedDevice, device_id)
+        if device is None or device.restaurant_id != principal.restaurant_id:
+            raise DomainError(404, "DEVICE_NOT_FOUND", "Dispositivo não encontrado.")
+        device.active = not device.active
+        audit(db, principal, "device.toggle", "allowed_device", device.id, request_id(request))
+        payload = {"id": device.id, "active": device.active}
+    return envelope(request, payload)
+
+
+@router.get("/backups")
+def list_backups(request: Request, principal: PrincipalDep, db: Db) -> Response:
+    require_admin(principal)
+    rows = db.scalars(
+        select(BackupRecord)
+        .where(BackupRecord.restaurant_id == principal.restaurant_id)
+        .order_by(BackupRecord.created_at.desc())
+        .limit(100)
+    )
+    return envelope(
+        request,
+        [
+            {
+                "id": row.id,
+                "database_file": row.database_file,
+                "manifest_file": row.manifest_file,
+                "database_engine": row.database_engine,
+                "sha256": row.sha256,
+                "verified_at": row.verified_at.isoformat(),
+                "created_at": row.created_at.isoformat(),
+            }
+            for row in rows
+        ],
+    )
+
+
+@router.post("/backups", status_code=201)
+def run_backup(request: Request, principal: PrincipalDep, db: Db) -> Response:
+    csrf(request, principal)
+    require_admin(principal)
+    backup_dir = settings.data_dir / "backups"
+    try:
+        result = create_backup(backup_dir)
+    except RuntimeError as exc:
+        raise DomainError(503, "BACKUP_FAILED", str(exc)) from exc
+    with atomic(db):
+        record = BackupRecord(
+            restaurant_id=principal.restaurant_id,
+            database_file=result["database"],
+            manifest_file=result["manifest"],
+            database_engine=result["engine"],
+            sha256=result["sha256"],
+        )
+        db.add(record)
+        db.flush()
+        audit(db, principal, "backup.create", "backup", record.id, request_id(request))
+        payload = {"id": record.id, "database_file": record.database_file, "verified": True}
+    return envelope(request, payload, 201)
+
+
+@router.post("/backups/{backup_id}/verify")
+def verify_backup(request: Request, backup_id: str, principal: PrincipalDep, db: Db) -> Response:
+    csrf(request, principal)
+    require_admin(principal)
+    record = db.get(BackupRecord, backup_id)
+    if record is None or record.restaurant_id != principal.restaurant_id:
+        raise DomainError(404, "BACKUP_NOT_FOUND", "Backup não encontrado.")
+    path = settings.data_dir / "backups" / record.database_file
+    if not path.is_file() or sha256(path) != record.sha256:
+        raise DomainError(409, "BACKUP_INVALID", "Arquivo ausente ou hash inválido.")
+    try:
+        verify_backup_file(path, record.database_engine)
+    except RuntimeError as exc:
+        raise DomainError(409, "BACKUP_INVALID", "A verificação de integridade falhou.") from exc
+    with atomic(db):
+        record.verified_at = datetime.now(UTC)
+        audit(db, principal, "backup.verify", "backup", record.id, request_id(request))
+    return envelope(request, {"id": record.id, "verified": True})
 
 
 @router.get("/print-jobs")
@@ -1422,6 +1700,155 @@ def reprint_job(
     return envelope(request, payload, 201)
 
 
+def fiscal_settings_payload(db: Session, restaurant_id: str) -> dict[str, Any]:
+    settings_row = db.scalar(
+        select(FiscalSettings).where(FiscalSettings.restaurant_id == restaurant_id)
+    )
+    readiness = fiscal_readiness(db, restaurant_id)
+    return {
+        "configured": settings_row is not None,
+        "enabled": bool(settings_row and settings_row.enabled),
+        "environment": settings_row.environment if settings_row else "HOMOLOGACAO",
+        "state_code": settings_row.state_code if settings_row else "CE",
+        "cnpj": settings_row.cnpj if settings_row else None,
+        "state_registration": settings_row.state_registration if settings_row else None,
+        "legal_name": settings_row.legal_name if settings_row else None,
+        "trade_name": settings_row.trade_name if settings_row else None,
+        "municipality_code": settings_row.municipality_code if settings_row else None,
+        "address": settings_row.address_json if settings_row else {},
+        "tax_regime": settings_row.tax_regime if settings_row else None,
+        "series": settings_row.series if settings_row else 1,
+        "next_number": settings_row.next_number if settings_row else 1,
+        "ready_for_activation": readiness.ready,
+        "readiness_issues": readiness.issues,
+        "secrets_configured": False,
+        "transmission_notice": (
+            "Transmissão NFC-e permanece desativada até homologação e ativação controlada."
+        ),
+    }
+
+
+def fiscal_document_payload(document: FiscalDocument) -> dict[str, Any]:
+    return {
+        "id": document.id,
+        "check_id": document.session_id,
+        "environment": document.environment,
+        "series": document.series,
+        "number": document.number,
+        "status": document.status,
+        "total_cents": document.total_cents,
+        "access_key": document.access_key,
+        "authorization_protocol": document.authorization_protocol,
+        "cancellation_reason": document.cancellation_reason,
+        "created_at": document.created_at.isoformat(),
+        "authorized_at": document.authorized_at.isoformat() if document.authorized_at else None,
+        "cancelled_at": document.cancelled_at.isoformat() if document.cancelled_at else None,
+    }
+
+
+@router.get("/fiscal/settings")
+def get_fiscal_settings(request: Request, principal: PrincipalDep, db: Db) -> Response:
+    require_admin(principal)
+    return envelope(request, fiscal_settings_payload(db, principal.restaurant_id))
+
+
+@router.put("/fiscal/settings")
+def put_fiscal_settings(
+    request: Request, command: FiscalSettingsCommand, principal: PrincipalDep, db: Db
+) -> Response:
+    csrf(request, principal)
+    require_admin(principal)
+    with atomic(db):
+        settings_row = db.scalar(
+            select(FiscalSettings).where(FiscalSettings.restaurant_id == principal.restaurant_id)
+        )
+        values = command.model_dump()
+        values["address_json"] = values.pop("address")
+        if settings_row is None:
+            settings_row = FiscalSettings(restaurant_id=principal.restaurant_id, **values)
+            db.add(settings_row)
+        else:
+            for field, value in values.items():
+                setattr(settings_row, field, value)
+            # Nunca habilitar transmissão por formulário: requer procedimento seguro externo.
+            settings_row.enabled = False
+        db.flush()
+        audit(
+            db,
+            principal,
+            "fiscal.settings_update",
+            "fiscal_settings",
+            settings_row.id,
+            request_id(request),
+        )
+        payload = fiscal_settings_payload(db, principal.restaurant_id)
+    return envelope(request, payload)
+
+
+@router.get("/fiscal/documents")
+def list_fiscal_documents(request: Request, principal: PrincipalDep, db: Db) -> Response:
+    require_admin(principal)
+    rows = db.scalars(
+        select(FiscalDocument)
+        .where(FiscalDocument.restaurant_id == principal.restaurant_id)
+        .order_by(FiscalDocument.created_at.desc())
+        .limit(100)
+    )
+    return envelope(request, [fiscal_document_payload(row) for row in rows])
+
+
+@router.post("/fiscal/checks/{session_id}/draft", status_code=201)
+def create_fiscal_draft(
+    request: Request, session_id: str, principal: PrincipalDep, db: Db
+) -> Response:
+    csrf(request, principal)
+    require_admin(principal)
+    with atomic(db):
+        document = build_draft(db, principal.restaurant_id, session_id)
+        audit(
+            db,
+            principal,
+            "fiscal.draft_create",
+            "fiscal_document",
+            document.id,
+            request_id(request),
+        )
+        payload = fiscal_document_payload(document)
+    return envelope(request, payload, 201)
+
+
+@router.post("/fiscal/documents/{document_id}/authorize")
+def authorize_fiscal_document(
+    request: Request, document_id: str, principal: PrincipalDep, db: Db
+) -> Response:
+    """Entrada futura para NFeAutorização; nunca envia enquanto desativado."""
+    csrf(request, principal)
+    require_admin(principal)
+    settings_row = db.scalar(
+        select(FiscalSettings).where(FiscalSettings.restaurant_id == principal.restaurant_id)
+    )
+    require_transmission_enabled(settings_row)
+    raise DomainError(501, "FISCAL_GATEWAY_NOT_CONFIGURED", "Gateway fiscal não configurado.")
+
+
+@router.post("/fiscal/documents/{document_id}/cancel")
+def cancel_fiscal_document(
+    request: Request,
+    document_id: str,
+    command: FiscalCancellationCommand,
+    principal: PrincipalDep,
+    db: Db,
+) -> Response:
+    """Entrada futura para evento 110111; preserva a trava de transmissão."""
+    csrf(request, principal)
+    require_admin(principal)
+    settings_row = db.scalar(
+        select(FiscalSettings).where(FiscalSettings.restaurant_id == principal.restaurant_id)
+    )
+    require_transmission_enabled(settings_row)
+    raise DomainError(501, "FISCAL_GATEWAY_NOT_CONFIGURED", "Gateway fiscal não configurado.")
+
+
 @router.get("/analytics/overview")
 def analytics_overview(
     request: Request, principal: PrincipalDep, db: Db, report_date: date | None = None
@@ -1429,9 +1856,42 @@ def analytics_overview(
     return envelope(request, overview(db, principal, report_date))
 
 
+@router.get("/analytics/productivity")
+def analytics_productivity(
+    request: Request, principal: PrincipalDep, db: Db, report_date: date | None = None
+) -> Response:
+    return envelope(request, productivity_report(db, principal, report_date))
+
+
+@router.get("/analytics/checks")
+def analytics_checks(
+    request: Request, principal: PrincipalDep, db: Db, report_date: date | None = None
+) -> Response:
+    return envelope(request, check_history_list(db, principal, report_date))
+
+
+@router.get("/analytics/checks/{check_id}")
+def analytics_check_detail(
+    request: Request, check_id: str, principal: PrincipalDep, db: Db
+) -> Response:
+    return envelope(request, check_history_detail(db, principal, check_id))
+
+
 @router.get("/health/live")
 def health_live(request: Request) -> Response:
     return envelope(request, {"status": "live"})
+
+
+@router.get("/system/connectivity")
+def system_connectivity(request: Request, principal: PrincipalDep) -> Response:
+    """Expõe separadamente a saúde local e o alcance externo do servidor."""
+    return envelope(
+        request,
+        {
+            "server_online": True,
+            "internet_online": internet_available(),
+        },
+    )
 
 
 @router.get("/health/ready")

@@ -15,18 +15,20 @@ class RealtimeHub:
     """Canal efêmero: o cliente sempre reconcilia por HTTP após receber um sinal."""
 
     def __init__(self) -> None:
-        self._clients: set[WebSocket] = set()
+        self._clients: dict[WebSocket, str] = {}
 
-    async def connect(self, websocket: WebSocket) -> None:
+    async def connect(self, websocket: WebSocket, restaurant_id: str) -> None:
         await websocket.accept()
-        self._clients.add(websocket)
+        self._clients[websocket] = restaurant_id
 
     def disconnect(self, websocket: WebSocket) -> None:
-        self._clients.discard(websocket)
+        self._clients.pop(websocket, None)
 
-    async def signal_refresh(self, event_type: str) -> None:
+    async def signal_refresh(self, event_type: str, restaurant_id: str) -> None:
         dead: list[WebSocket] = []
-        for client in self._clients:
+        for client, client_restaurant_id in self._clients.items():
+            if client_restaurant_id != restaurant_id:
+                continue
             try:
                 await client.send_json({"type": "refresh", "event_type": event_type})
             except Exception:
@@ -46,7 +48,7 @@ async def process_outbox_once() -> int:
     db = SessionLocal()
     try:
         now = utcnow()
-        event = db.scalar(
+        statement = (
             select(OutboxEvent)
             .where(
                 OutboxEvent.status.in_(["PENDING", "CLAIMED"]),
@@ -56,6 +58,9 @@ async def process_outbox_once() -> int:
             .order_by(OutboxEvent.created_at)
             .limit(1)
         )
+        if db.get_bind().dialect.name == "postgresql":
+            statement = statement.with_for_update(skip_locked=True)
+        event = db.scalar(statement)
         if event is None:
             return 0
         event.status = "CLAIMED"
@@ -64,7 +69,7 @@ async def process_outbox_once() -> int:
         event.attempts += 1
         db.commit()
         try:
-            await hub.signal_refresh(event.event_type)
+            await hub.signal_refresh(event.event_type, event.restaurant_id)
             event.status = "PROCESSED"
             event.processed_at = utcnow()
             event.lease_until = None
@@ -106,7 +111,7 @@ async def process_print_jobs_once() -> int:
     job_id: str | None = None
     try:
         now = utcnow()
-        job = db.scalar(
+        statement = (
             select(PrintJob)
             .where(
                 PrintJob.status.in_(["PENDING", "CLAIMED"]),
@@ -116,6 +121,9 @@ async def process_print_jobs_once() -> int:
             .order_by(PrintJob.created_at)
             .limit(1)
         )
+        if db.get_bind().dialect.name == "postgresql":
+            statement = statement.with_for_update(skip_locked=True)
+        job = db.scalar(statement)
         if job is None:
             return 0
         printer = db.get(Printer, job.printer_id)

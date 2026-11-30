@@ -37,9 +37,7 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     bind = op.get_bind()
-    rows = bind.execute(
-        text("SELECT id, permissions FROM roles WHERE code = 'waiter'")
-    )
+    rows = bind.execute(text("SELECT id, permissions FROM roles WHERE code = 'waiter'"))
     for role_id, stored_permissions in rows:
         permissions = (
             json.loads(stored_permissions)

@@ -15,9 +15,10 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.responses import Response
 
-from pdv.api import router
+from pdv.api import origin_allowed, router
 from pdv.config import settings
 from pdv.db import SessionLocal
+from pdv.network import device_allowed, forwarded_client_ip
 from pdv.realtime import hub, outbox_loop
 from pdv.security import authenticate
 from pdv.services import DomainError
@@ -59,6 +60,23 @@ async def request_context(
     request: Request, call_next: Callable[[Request], Awaitable[Response]]
 ) -> Response:
     request.state.request_id = f"req_{uuid.uuid4().hex}"
+    request.state.client_ip = forwarded_client_ip(
+        request.client.host if request.client else None,
+        request.headers.get("x-forwarded-for"),
+    )
+    if request.url.path not in {"/api/v1/health/live"} and not device_allowed(
+        request.state.client_ip
+    ):
+        return JSONResponse(
+            status_code=403,
+            content={
+                "error": {
+                    "code": "DEVICE_BLOCKED",
+                    "message": "Este dispositivo não está autorizado para acessar o PDV.",
+                },
+                "request_id": request.state.request_id,
+            },
+        )
     content_length = request.headers.get("content-length")
     is_product_image_upload = (
         request.method == "PUT"
@@ -116,8 +134,15 @@ app.include_router(router)
 
 @app.websocket("/api/v1/stream")
 async def stream(websocket: WebSocket) -> None:
+    client_ip = forwarded_client_ip(
+        websocket.client.host if websocket.client else None,
+        websocket.headers.get("x-forwarded-for"),
+    )
+    if not device_allowed(client_ip):
+        await websocket.close(code=1008)
+        return
     origin = websocket.headers.get("origin")
-    if origin and origin.rstrip("/") not in settings.origin_set:
+    if origin and not origin_allowed(origin):
         await websocket.close(code=1008)
         return
     db = SessionLocal()
@@ -126,11 +151,14 @@ async def stream(websocket: WebSocket) -> None:
         if principal is None:
             await websocket.close(code=1008)
             return
-        await hub.connect(websocket)
+        await hub.connect(websocket, principal.restaurant_id)
         await websocket.send_json({"type": "connected"})
         while True:
             message = await websocket.receive_json()
             if message.get("type") == "ping":
+                if authenticate(db, websocket.cookies.get(settings.cookie_name)) is None:
+                    await websocket.close(code=1008)
+                    return
                 await websocket.send_json({"type": "pong"})
     except WebSocketDisconnect:
         pass
@@ -143,4 +171,4 @@ install_ui(app)
 
 
 def main() -> None:
-    uvicorn.run("pdv.main:app", host="127.0.0.1", port=8080, proxy_headers=False)
+    uvicorn.run("pdv.main:app", host="0.0.0.0", port=8080, proxy_headers=False)

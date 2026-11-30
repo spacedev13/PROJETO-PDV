@@ -1,0 +1,20 @@
+{
+    # A CA interna atende à LAN. Instale a raiz gerada pelo Caddy nos dispositivos.
+    local_certs
+}
+
+http://{$PDV_PUBLIC_HOST:clickpdv.local} {
+    redir https://{host}{uri} permanent
+}
+
+https://{$PDV_PUBLIC_HOST:clickpdv.local} {
+    tls internal
+    encode zstd gzip
+    header {
+        Strict-Transport-Security "max-age=31536000"
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Referrer-Policy "same-origin"
+    }
+    reverse_proxy pdv:8080
+}

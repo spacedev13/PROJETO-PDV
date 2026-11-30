@@ -10,10 +10,21 @@ from pdv.config import settings
 
 def make_engine(database_url: str | None = None) -> Engine:
     url = database_url or settings.database_url
-    connect_args = {"check_same_thread": False, "timeout": 5} if url.startswith("sqlite") else {}
-    engine = create_engine(url, connect_args=connect_args, pool_pre_ping=True)
+    sqlite = url.startswith("sqlite")
+    connect_args = (
+        {"check_same_thread": False, "timeout": 5}
+        if sqlite
+        else {"connect_timeout": settings.database_connect_timeout_seconds}
+    )
+    engine = create_engine(
+        url,
+        connect_args=connect_args,
+        pool_pre_ping=True,
+        pool_size=5 if sqlite else settings.database_pool_size,
+        max_overflow=0 if sqlite else settings.database_max_overflow,
+    )
 
-    if url.startswith("sqlite"):
+    if sqlite:
 
         @event.listens_for(engine, "connect")
         def configure_sqlite(dbapi_connection: object, _connection_record: object) -> None:

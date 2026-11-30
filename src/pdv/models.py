@@ -14,6 +14,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from sqlalchemy.types import JSON
 
@@ -24,6 +25,9 @@ def utcnow() -> datetime:
 
 def new_id(prefix: str) -> str:
     return f"{prefix}_{uuid.uuid4().hex}"
+
+
+JsonDocument = JSON().with_variant(JSONB, "postgresql")
 
 
 class Base(DeclarativeBase):
@@ -48,7 +52,7 @@ class Role(Base):
     restaurant_id: Mapped[str] = mapped_column(ForeignKey("restaurants.id", ondelete="RESTRICT"))
     code: Mapped[str] = mapped_column(String(40))
     name: Mapped[str] = mapped_column(String(80))
-    permissions: Mapped[list[str]] = mapped_column(JSON, default=list)
+    permissions: Mapped[list[str]] = mapped_column(JsonDocument, default=list)
     station_id: Mapped[str | None] = mapped_column(ForeignKey("kitchen_stations.id"), nullable=True)
     active: Mapped[bool] = mapped_column(Boolean, default=True)
 
@@ -123,6 +127,20 @@ class Printer(Base):
     timeout_ms: Mapped[int] = mapped_column(Integer, default=3000)
 
 
+class AllowedDevice(Base):
+    """Dispositivo explicitamente autorizado a acessar esta instalação pela LAN."""
+
+    __tablename__ = "allowed_devices"
+    __table_args__ = (UniqueConstraint("restaurant_id", "ip_address", name="uq_allowed_device_ip"),)
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True, default=lambda: new_id("dev"))
+    restaurant_id: Mapped[str] = mapped_column(ForeignKey("restaurants.id", ondelete="RESTRICT"))
+    label: Mapped[str] = mapped_column(String(80))
+    ip_address: Mapped[str] = mapped_column(String(45))
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
 class StationPrinter(Base):
     __tablename__ = "station_printers"
     __table_args__ = (
@@ -155,6 +173,7 @@ Index(
     ProductGroup.name,
     unique=True,
     sqlite_where=ProductGroup.parent_id.is_(None),
+    postgresql_where=ProductGroup.parent_id.is_(None),
 )
 Index(
     "uq_child_group_name",
@@ -163,6 +182,7 @@ Index(
     ProductGroup.name,
     unique=True,
     sqlite_where=ProductGroup.parent_id.is_not(None),
+    postgresql_where=ProductGroup.parent_id.is_not(None),
 )
 
 
@@ -201,6 +221,10 @@ class Product(Base):
     )
     group_id: Mapped[str] = mapped_column(ForeignKey("product_groups.id", ondelete="RESTRICT"))
     station_id: Mapped[str] = mapped_column(ForeignKey("kitchen_stations.id", ondelete="RESTRICT"))
+    # Rota opcional por item. Quando ausente, usa as rotas ativas do setor.
+    printer_id: Mapped[str | None] = mapped_column(
+        ForeignKey("printers.id", ondelete="RESTRICT"), nullable=True
+    )
     name: Mapped[str] = mapped_column(String(120))
     description: Mapped[str | None] = mapped_column(String(500))
     image_path: Mapped[str | None] = mapped_column(String(255))
@@ -210,6 +234,14 @@ class Product(Base):
     sort_order: Mapped[int] = mapped_column(Integer, default=0)
     active: Mapped[bool] = mapped_column(Boolean, default=True)
     version: Mapped[int] = mapped_column(Integer, default=1)
+    # Dados fiscais são opcionais enquanto o módulo NFC-e está desativado.
+    # A ativação valida a existência desses snapshots para cada item vendido.
+    ncm: Mapped[str | None] = mapped_column(String(8), nullable=True)
+    cfop: Mapped[str | None] = mapped_column(String(4), nullable=True)
+    cst_csosn: Mapped[str | None] = mapped_column(String(3), nullable=True)
+    fiscal_origin: Mapped[str] = mapped_column(String(1), default="0")
+    fiscal_unit: Mapped[str] = mapped_column(String(6), default="UN")
+    cest: Mapped[str | None] = mapped_column(String(7), nullable=True)
 
 
 Index(
@@ -244,6 +276,9 @@ class DiningTable(Base):
     restaurant_id: Mapped[str] = mapped_column(ForeignKey("restaurants.id", ondelete="RESTRICT"))
     label: Mapped[str] = mapped_column(String(30))
     active: Mapped[bool] = mapped_column(Boolean, default=True)
+    # Mesas criadas no momento do atendimento deixam de aparecer ao fechar o check.
+    # A entidade permanece para preservar o histórico do atendimento.
+    is_dynamic: Mapped[bool] = mapped_column(Boolean, default=False)
     sort_order: Mapped[int] = mapped_column(Integer, default=0)
     version: Mapped[int] = mapped_column(Integer, default=1)
 
@@ -269,6 +304,7 @@ Index(
     TableSession.table_id,
     unique=True,
     sqlite_where=TableSession.state == "OPEN",
+    postgresql_where=TableSession.state == "OPEN",
 )
 
 
@@ -289,6 +325,7 @@ Index(
     TableAssignment.session_id,
     unique=True,
     sqlite_where=TableAssignment.ended_at.is_(None),
+    postgresql_where=TableAssignment.ended_at.is_(None),
 )
 
 
@@ -319,6 +356,9 @@ class OrderItem(Base):
     product_id: Mapped[str] = mapped_column(ForeignKey("products.id", ondelete="RESTRICT"))
     product_name_snapshot: Mapped[str] = mapped_column(String(120))
     group_name_snapshot: Mapped[str] = mapped_column(String(100))
+    # Fiscal attributes must be frozen with the sale.  Catalog changes cannot
+    # silently alter the tax identity of a historical check.
+    fiscal_snapshot_json: Mapped[dict[str, Any]] = mapped_column(JsonDocument, default=dict)
     quantity: Mapped[int] = mapped_column(Integer)
     unit_price_cents: Mapped[int] = mapped_column(Integer)
     options_total_cents: Mapped[int] = mapped_column(Integer, default=0)
@@ -368,7 +408,7 @@ class OrderEvent(Base):
     new_state: Mapped[str | None] = mapped_column(String(16))
     actor_id: Mapped[str | None] = mapped_column(ForeignKey("users.id", ondelete="RESTRICT"))
     occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
-    metadata_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    metadata_json: Mapped[dict[str, Any]] = mapped_column(JsonDocument, default=dict)
     command_id: Mapped[str | None] = mapped_column(String(100), unique=True)
 
 
@@ -388,7 +428,7 @@ class OrderIdempotencyKey(Base):
     request_hash: Mapped[str] = mapped_column(String(64))
     resource_id: Mapped[str | None] = mapped_column(ForeignKey("orders.id", ondelete="RESTRICT"))
     http_status: Mapped[int] = mapped_column(Integer)
-    response_json: Mapped[dict[str, Any]] = mapped_column(JSON)
+    response_json: Mapped[dict[str, Any]] = mapped_column(JsonDocument)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
@@ -433,7 +473,7 @@ class Notification(Base):
     order_id: Mapped[str] = mapped_column(ForeignKey("orders.id", ondelete="RESTRICT"))
     item_id: Mapped[str | None] = mapped_column(ForeignKey("order_items.id", ondelete="RESTRICT"))
     type: Mapped[str] = mapped_column(String(50))
-    payload_json: Mapped[dict[str, Any]] = mapped_column(JSON)
+    payload_json: Mapped[dict[str, Any]] = mapped_column(JsonDocument)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     read_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     dedupe_key: Mapped[str] = mapped_column(String(200), unique=True)
@@ -447,7 +487,7 @@ class OutboxEvent(Base):
     event_type: Mapped[str] = mapped_column(String(80))
     aggregate_type: Mapped[str] = mapped_column(String(40))
     aggregate_id: Mapped[str] = mapped_column(String(40))
-    payload_json: Mapped[dict[str, Any]] = mapped_column(JSON)
+    payload_json: Mapped[dict[str, Any]] = mapped_column(JsonDocument)
     status: Mapped[str] = mapped_column(String(12), default="PENDING", index=True)
     attempts: Mapped[int] = mapped_column(Integer, default=0)
     next_attempt_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
@@ -470,7 +510,7 @@ class PrintJob(Base):
     printer_id: Mapped[str] = mapped_column(ForeignKey("printers.id", ondelete="RESTRICT"))
     kind: Mapped[str] = mapped_column(String(30), default="TICKET")
     status: Mapped[str] = mapped_column(String(16), default="PENDING", index=True)
-    payload_snapshot_json: Mapped[dict[str, Any]] = mapped_column(JSON)
+    payload_snapshot_json: Mapped[dict[str, Any]] = mapped_column(JsonDocument)
     attempts: Mapped[int] = mapped_column(Integer, default=0)
     next_attempt_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -482,6 +522,76 @@ class PrintJob(Base):
     reprint_reason: Mapped[str | None] = mapped_column(String(300))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     dedupe_key: Mapped[str] = mapped_column(String(200), unique=True)
+
+
+class BackupRecord(Base):
+    __tablename__ = "backup_records"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True, default=lambda: new_id("bkp"))
+    restaurant_id: Mapped[str] = mapped_column(ForeignKey("restaurants.id", ondelete="RESTRICT"))
+    database_file: Mapped[str] = mapped_column(String(255))
+    manifest_file: Mapped[str] = mapped_column(String(255))
+    database_engine: Mapped[str] = mapped_column(String(20), default="sqlite")
+    sha256: Mapped[str] = mapped_column(String(64))
+    verified_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class FiscalSettings(Base):
+    """Configuração não sigilosa da NFC-e por instalação.
+
+    Certificado A1, senha, CSC e CSRT nunca são persistidos nesta tabela: eles
+    devem ser injetados no processo por armazenamento de segredo/ACL.
+    """
+
+    __tablename__ = "fiscal_settings"
+    __table_args__ = (UniqueConstraint("restaurant_id", name="uq_fiscal_settings_restaurant"),)
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True, default=lambda: new_id("fsc"))
+    restaurant_id: Mapped[str] = mapped_column(ForeignKey("restaurants.id", ondelete="RESTRICT"))
+    enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    environment: Mapped[str] = mapped_column(String(20), default="HOMOLOGACAO")
+    state_code: Mapped[str] = mapped_column(String(2), default="CE")
+    cnpj: Mapped[str | None] = mapped_column(String(14), nullable=True)
+    state_registration: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    legal_name: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    trade_name: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    municipality_code: Mapped[str | None] = mapped_column(String(7), nullable=True)
+    address_json: Mapped[dict[str, Any]] = mapped_column(JsonDocument, default=dict)
+    tax_regime: Mapped[str | None] = mapped_column(String(4), nullable=True)
+    series: Mapped[int] = mapped_column(Integer, default=1)
+    next_number: Mapped[int] = mapped_column(Integer, default=1)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow
+    )
+
+
+class FiscalDocument(Base):
+    """Trilha fiscal imutável para uma NFC-e e seus eventos."""
+
+    __tablename__ = "fiscal_documents"
+    __table_args__ = (
+        UniqueConstraint("restaurant_id", "series", "number", name="uq_nfce_series_number"),
+        UniqueConstraint("session_id", name="uq_nfce_session"),
+    )
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True, default=lambda: new_id("nfc"))
+    restaurant_id: Mapped[str] = mapped_column(ForeignKey("restaurants.id", ondelete="RESTRICT"))
+    session_id: Mapped[str] = mapped_column(ForeignKey("table_sessions.id", ondelete="RESTRICT"))
+    environment: Mapped[str] = mapped_column(String(20))
+    series: Mapped[int] = mapped_column(Integer)
+    number: Mapped[int] = mapped_column(Integer)
+    status: Mapped[str] = mapped_column(String(24), default="DRAFT", index=True)
+    total_cents: Mapped[int] = mapped_column(Integer)
+    access_key: Mapped[str | None] = mapped_column(String(44), unique=True, nullable=True)
+    authorization_protocol: Mapped[str | None] = mapped_column(String(30), nullable=True)
+    xml_unsigned: Mapped[str] = mapped_column(Text)
+    xml_authorized: Mapped[str | None] = mapped_column(Text, nullable=True)
+    cancellation_reason: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    cancellation_protocol: Mapped[str | None] = mapped_column(String(30), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    authorized_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class AuditLog(Base):
@@ -499,4 +609,4 @@ class AuditLog(Base):
     result: Mapped[str] = mapped_column(String(20), default="SUCCESS")
     reason: Mapped[str | None] = mapped_column(String(300))
     request_id: Mapped[str] = mapped_column(String(50))
-    safe_diff_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    safe_diff_json: Mapped[dict[str, Any]] = mapped_column(JsonDocument, default=dict)

@@ -85,30 +85,50 @@ class ProductOptionGroupCommand(Command):
 class ProductCommand(Command):
     group_id: str
     station_id: str
+    printer_id: str | None = None
     name: str = Field(min_length=1, max_length=120)
     description: str | None = Field(default=None, max_length=500)
     price_cents: int = Field(ge=0, le=10_000_000)
     availability: Literal["ACTIVE", "SOLD_OUT", "HIDDEN"] = "ACTIVE"
     unavailable_reason: str | None = Field(default=None, max_length=160)
     sort_order: int = Field(default=0, ge=0, le=10_000)
+    ncm: str | None = Field(default=None, pattern=r"^\d{8}$")
+    cfop: str | None = Field(default=None, pattern=r"^\d{4}$")
+    cst_csosn: str | None = Field(default=None, pattern=r"^\d{3}$")
+    fiscal_origin: str = Field(default="0", pattern=r"^[0-8]$")
+    fiscal_unit: str = Field(default="UN", pattern=r"^[A-Za-z]{1,6}$")
+    cest: str | None = Field(default=None, pattern=r"^\d{7}$")
     option_groups: list[ProductOptionGroupCommand] = Field(default_factory=list, max_length=20)
 
 
 class ProductPatch(Command):
     group_id: str | None = None
     station_id: str | None = None
+    printer_id: str | None = None
     name: str | None = Field(default=None, min_length=1, max_length=120)
     description: str | None = Field(default=None, max_length=500)
     price_cents: int | None = Field(default=None, ge=0, le=10_000_000)
     availability: Literal["ACTIVE", "SOLD_OUT", "HIDDEN"] | None = None
     unavailable_reason: str | None = Field(default=None, max_length=160)
     active: bool | None = None
+    ncm: str | None = Field(default=None, pattern=r"^\d{8}$")
+    cfop: str | None = Field(default=None, pattern=r"^\d{4}$")
+    cst_csosn: str | None = Field(default=None, pattern=r"^\d{3}$")
+    fiscal_origin: str | None = Field(default=None, pattern=r"^[0-8]$")
+    fiscal_unit: str | None = Field(default=None, pattern=r"^[A-Za-z]{1,6}$")
+    cest: str | None = Field(default=None, pattern=r"^\d{7}$")
     expected_version: int = Field(ge=1)
 
 
 class TableCommand(Command):
     label: str = Field(min_length=1, max_length=30)
     sort_order: int = Field(default=0, ge=0, le=10_000)
+
+
+class CheckCommand(Command):
+    """Abre um atendimento e cria (ou reativa) sua mesa operacional."""
+
+    table_label: str = Field(min_length=1, max_length=30)
 
 
 class VersionCommand(Command):
@@ -158,5 +178,30 @@ class StationPrinterCommand(Command):
     kind: Literal["TICKET", "CONFERENCE"] = "TICKET"
 
 
+class DeviceCommand(Command):
+    label: str = Field(min_length=2, max_length=80)
+    ip_address: str = Field(min_length=3, max_length=45)
+
+
 class ReprintCommand(Command):
     reason: str = Field(min_length=3, max_length=300)
+
+
+class FiscalSettingsCommand(Command):
+    """Dados não sigilosos necessários para preparar NFC-e modelo 65."""
+
+    environment: Literal["HOMOLOGACAO", "PRODUCAO"] = "HOMOLOGACAO"
+    state_code: Literal["CE"] = "CE"
+    cnpj: str | None = Field(default=None, pattern=r"^\d{14}$")
+    state_registration: str | None = Field(default=None, min_length=2, max_length=20)
+    legal_name: str | None = Field(default=None, min_length=2, max_length=120)
+    trade_name: str | None = Field(default=None, min_length=2, max_length=120)
+    municipality_code: str | None = Field(default=None, pattern=r"^\d{7}$")
+    address: dict[str, str] = Field(default_factory=dict, max_length=12)
+    tax_regime: str | None = Field(default=None, pattern=r"^\d{1,4}$")
+    series: int = Field(default=1, ge=1, le=999)
+    next_number: int = Field(default=1, ge=1, le=999_999_999)
+
+
+class FiscalCancellationCommand(Command):
+    reason: str = Field(min_length=15, max_length=255)
